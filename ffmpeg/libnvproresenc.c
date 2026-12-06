@@ -159,7 +159,8 @@ static int init_cuda_frames(AVCodecContext* avctx)
     fc = (AVHWFramesContext*)avctx->hw_frames_ctx->data;
     hw = fc->device_ctx->hwctx;
     /* 10-bit 4:2:2 is uploaded as p210 or p216; the library reads their top
-     * 10 bits, which is exact for 10-bit sources */
+     * 10 bits. p210 holds a 10-bit source exactly; swscale's conversion to
+     * p216 does not, so p216 frames need not give prores_ks's packets. */
     s->format = fc->sw_format == AV_PIX_FMT_P210 ? NVPRORES_FMT_P210 :
                 fc->sw_format == AV_PIX_FMT_P216 ? NVPRORES_FMT_P216 :
                 map_format(fc->sw_format);

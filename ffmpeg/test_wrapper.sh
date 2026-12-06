@@ -86,8 +86,9 @@ case " $backends " in
     if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
        $ff -v error -init_hw_device cuda=cu:0 -f lavfi -i testsrc2 -frames:v 1 -f null - 2>/dev/null; then
         # the upload format is named: left to itself FFmpeg may pick
-        # yuv422p16, which the encoder does not take
-        run_hw hw_p216    "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p216le" 10 "-profile:v hq"
+        # yuv422p16, which the encoder does not take. p210 holds the 10-bit
+        # samples exactly; FFmpeg's conversion to p216 does not.
+        run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
         run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
     else
         echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"

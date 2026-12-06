@@ -253,9 +253,11 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   frames, for example from `hwupload` or NVDEC, and encodes them where they
   are. They must be in the primary CUDA context, so upload with `hwupload`
   and `-filter_hw_device` (`hwupload_cuda` makes a context of its own). In
-  practice that means 4:2:2 uploaded as p210 or p216, named before
-  `hwupload`, since FFmpeg may otherwise pick yuv422p16. FFmpeg's CUDA
-  frames have no 4:4:4 format with alpha.
+  practice that means 4:2:2 uploaded as p210, named before `hwupload`
+  (FFmpeg may otherwise pick yuv422p16, which the encoder does not take).
+  p216 is accepted too, but FFmpeg's conversion to it changes the 10-bit
+  values, so the packets need not match `prores_ks`. FFmpeg's CUDA frames
+  have no 4:4:4 format with alpha.
 
   ```sh
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
