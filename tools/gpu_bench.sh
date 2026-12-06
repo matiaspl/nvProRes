@@ -1,0 +1,208 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# Build, test and benchmark nvProRes on a CUDA machine against FFmpeg's own
+# ProRes codecs (prores_ks encoder, prores decoder), FFmpeg 9.1.
+#
+#   tools/gpu_bench.sh [workdir]        (default workdir: ./gpu_bench)
+#
+# Steps, each logged to $workdir/logs:
+#   1. toolchain: system nvcc, or NVIDIA's CUDA 13 pip wheels in a venv
+#   2. nvProRes (Release, CUDA for this GPU's architecture), installed into
+#      $workdir/prefix
+#   3. FFmpeg 9.1 with its x86 SIMD, plus the prores_cuda wrapper
+#   4. correctness: ctest, prores_gpu_tests verify (real GPU vs CPU),
+#      FFmpeg parity through the CUDA backend, ffmpeg/test_wrapper.sh
+#   5. speed: library API (prores_gpu_tests bench) and, inside one FFmpeg
+#      binary, prores_cuda against prores_ks / prores on the same frames
+# The summary is written to $workdir/report.txt.
+#
+# Needs: an NVIDIA driver, git, cmake >= 3.18, g++, make, nasm, pkg-config,
+# python3. On Debian/Ubuntu, missing packages are installed with apt-get.
+#
+# GPU_BENCH_DRY=1 runs everything without a GPU (the CUDA rows then fail);
+# it exists to test this script.
+set -u
+dry=${GPU_BENCH_DRY:-}
+here=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mkdir -p "${1:-$PWD/gpu_bench}" && cd "${1:-$PWD/gpu_bench}" && pwd)
+logs=$work/logs
+report=$work/report.txt
+mkdir -p "$logs"
+: > "$report"
+jobs=$(nproc)
+
+say() { echo "$*" | tee -a "$report"; }
+die() { say "ERROR: $*"; exit 1; }
+run() {   # run LOGNAME cmd...  (output to log; returns the command's status)
+    local log=$logs/$1.log
+    shift
+    "$@" > "$log" 2>&1
+}
+
+say "nvProRes GPU build/test/benchmark  $(date -u '+%Y-%m-%d %H:%M UTC')"
+say "host: $(hostname)  cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //') x $jobs threads"
+say "source: $here ($(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo 'not a git checkout'))"
+
+# ------------------------------------------------------------- 1. toolchain
+need=
+for t in git cmake g++ make nasm pkg-config python3 curl; do command -v $t >/dev/null || need="$need $t"; done
+if [ -n "$need" ]; then
+    say "installing:$need"
+    if command -v apt-get >/dev/null; then
+        run apt-update apt-get update && run apt apt-get install -y $need python3-venv ||
+            die "apt-get install failed, see $logs/apt.log"
+    else
+        die "missing tools:$need"
+    fi
+fi
+if [ -n "$dry" ]; then
+    gpu="(dry run), -, -, 8.6"; drv_cuda=130
+else
+    command -v nvidia-smi >/dev/null || die "nvidia-smi not found: no NVIDIA driver"
+    gpu=$(nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader | head -1)
+    [ -n "$gpu" ] || die "nvidia-smi lists no GPU"
+    drv_cuda=$(nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9]*\)\.\([0-9]*\).*/\1\2/p' | head -1)
+fi
+say "gpu: $gpu"
+cap=$(echo "$gpu" | awk -F', ' '{print $4}' | tr -d .)
+
+nvcc=
+if command -v nvcc >/dev/null; then nvcc=$(command -v nvcc)
+elif [ -x /usr/local/cuda/bin/nvcc ]; then nvcc=/usr/local/cuda/bin/nvcc
+fi
+if [ -z "$nvcc" ]; then
+    # NVIDIA publishes the CUDA 13 compiler, runtime and headers on PyPI.
+    [ "${drv_cuda:-0}" -ge 130 ] ||
+        die "no nvcc, and the driver supports CUDA ${drv_cuda:-?} (< 13.0) so the pip toolkit cannot be used; install a CUDA toolkit"
+    if [ ! -x "$work/cuda/nvidia/cu13/bin/nvcc" ]; then
+        say "toolkit: installing CUDA 13 from PyPI into $work/cuda"
+        run venv python3 -m venv "$work/venv" || die "python3 -m venv failed (install python3-venv)"
+        run pip "$work/venv/bin/pip" install --target "$work/cuda" \
+            nvidia-cuda-nvcc nvidia-cuda-runtime nvidia-cuda-cccl nvidia-cuda-crt nvidia-nvvm ||
+            die "pip install failed, see $logs/pip.log"
+        ln -sf libcudart.so.13 "$work/cuda/nvidia/cu13/lib/libcudart.so"
+    fi
+    nvcc=$work/cuda/nvidia/cu13/bin/nvcc
+fi
+say "nvcc: $nvcc ($($nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p'))  arch: sm_$cap"
+cudalib=$(dirname "$(dirname "$nvcc")")/lib
+export LD_LIBRARY_PATH=$work/prefix/lib:$cudalib:$cudalib/../lib64:${LD_LIBRARY_PATH:-}
+
+# ------------------------------------------------------------- 2. nvProRes
+say ""
+say "== build nvProRes"
+build=$work/build
+run cmake-configure cmake -S "$here" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_COMPILER="$nvcc" -DNVPRORES_CUDA_ARCH="$cap" -DCMAKE_INSTALL_PREFIX="$work/prefix" ||
+    die "cmake configure failed, see $logs/cmake-configure.log"
+grep -q "CUDA backend via" "$logs/cmake-configure.log" || die "CMake did not enable the CUDA backend"
+run cmake-build cmake --build "$build" -j "$jobs" || die "build failed, see $logs/cmake-build.log"
+run cmake-install cmake --install "$build" || die "install failed"
+say "ok   built and installed into $work/prefix"
+if "$build/prores_gpu_tests" bench 16x16 1 2>&1 | grep -q 'no device'; then
+    [ -n "$dry" ] && say "(dry run: no CUDA device)" || die "the library sees no CUDA device"
+fi
+
+# ------------------------------------------------------------- 3. FFmpeg 9.1
+say ""
+say "== build FFmpeg 9.1 (with x86 SIMD) + prores_cuda"
+ff_src=$work/ffmpeg-9.1
+if [ ! -f "$ff_src/configure" ]; then
+    run ffmpeg-clone git clone --depth 1 --branch n9.1 https://github.com/FFmpeg/FFmpeg "$ff_src" ||
+        die "cloning FFmpeg failed, see $logs/ffmpeg-clone.log"
+fi
+run ffmpeg-apply "$here/ffmpeg/apply.sh" "$ff_src" || die "apply.sh failed"
+(
+    cd "$ff_src" &&
+    PKG_CONFIG_PATH=$work/prefix/lib/pkgconfig ./configure --prefix="$work/ffprefix" \
+        --disable-everything --disable-doc --disable-network --disable-autodetect \
+        --enable-libnvprores \
+        --enable-encoder='prores_ks,prores_cuda,rawvideo,wrapped_avframe' \
+        --enable-decoder='prores,prores_cuda,rawvideo,wrapped_avframe' \
+        --enable-muxer='rawvideo,mov,null,framemd5' --enable-demuxer='rawvideo,mov' \
+        --enable-protocol='file,pipe' \
+        --enable-filter='scale,format,null,testsrc2,noise,nullsink,copy,setfield,setparams,crop,pad' \
+        --enable-indev=lavfi --enable-swscale --enable-ffmpeg --disable-ffplay --disable-ffprobe \
+        --extra-ldflags="-Wl,-rpath,$work/prefix/lib -Wl,-rpath,$cudalib"
+) > "$logs/ffmpeg-configure.log" 2>&1 || die "FFmpeg configure failed, see $logs/ffmpeg-configure.log"
+run ffmpeg-build make -C "$ff_src" -j "$jobs" || die "FFmpeg build failed, see $logs/ffmpeg-build.log"
+ff=$ff_src/ffmpeg
+say "ok   $($ff -version | head -1 | cut -d' ' -f1-3)"
+
+# ------------------------------------------------------------- 4. correctness
+say ""
+say "== correctness"
+check() {   # check NAME cmd...
+    local name=$1
+    shift
+    local status=FAIL
+    run "$name" "$@" && status="ok  "
+    say "$status $name: $(grep -E 'tests passed|tests failed|verify:|parity:|wrapper:|no CUDA device' "$logs/$name.log" | tail -1)"
+}
+check ctest env FFMPEG="$ff" ctest --test-dir "$build" --output-on-failure
+check gpu_verify "$build/prores_gpu_tests" verify
+check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
+check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
+
+# ------------------------------------------------------------- 5. speed
+say ""
+say "== speed: library API (encode from / decode to host memory)"
+for size in 1920x1080 3840x2160; do
+    "$build/prores_gpu_tests" bench "$size" 60 > "$logs/bench-$size.log" 2>&1
+    sed 's/^/   /' "$logs/bench-$size.log" | tee -a "$report"
+done
+
+# Same frames through FFmpeg's codecs and prores_cuda, in one binary.
+# Sources live in RAM; -benchmark gives wall time ("rtime").
+shm=/dev/shm/nvprores_bench
+[ -d /dev/shm ] || shm=$work/tmp
+mkdir -p "$shm"
+trap 'rm -rf "$shm"' EXIT
+timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  rtime"
+    local frames=$1
+    shift
+    local t
+    t=$($ff -hide_banner -nostdin -benchmark "$@" 2>&1 | sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p' | tail -1)
+    [ -n "$t" ] && awk -v f="$frames" -v t="$t" 'BEGIN { printf "%8.1f fps  (%.2f s)", f / t, t }' ||
+        printf "    failed"
+}
+pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-12; }
+
+bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
+    local name=$1 size=$2 pix=$3 frames=$4 opts=$5 vf=${6:-}
+    local src=$shm/$name.yuv
+    $ff -v error -y -f lavfi -i "testsrc2=s=$size:r=25,format=$pix,noise=alls=8:allf=t" \
+        -frames:v "$frames" -f rawvideo "$src" || { say "   $name: source failed"; return; }
+    local in="-f rawvideo -pix_fmt $pix -s $size -i $src${vf:+ -vf $vf}"
+    say ""
+    say "-- $name: $size $pix, $frames frames, $opts"
+    say "   encode (raw frames in RAM -> packets, null output)"
+    say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
+    say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
+    say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
+    $ff -v error -y $in -c:v prores_ks $opts "$shm/ks.mov"
+    $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$shm/nv.mov"
+    if [ "$(pktsum "$shm/ks.mov")" = "$(pktsum "$shm/nv.mov")" ]; then
+        say "     packets: identical ($(stat -c %s "$shm/ks.mov") bytes)"
+    else
+        say "     packets: DIFFER from prores_ks"
+    fi
+    say "   decode (packets -> $pix frames, null output)"
+    say "     prores (FFmpeg, SIMD)      $(timeit "$frames" -i "$shm/ks.mov" -f null -)"
+    say "     prores -cpuflags 0 (C)     $(timeit "$frames" -cpuflags 0 -i "$shm/ks.mov" -f null -)"
+    say "     prores_cuda -backend cpu   $(timeit "$frames" -c:v prores_cuda -backend cpu -i "$shm/ks.mov" -f null -)"
+    say "     prores_cuda -backend cuda  $(timeit "$frames" -c:v prores_cuda -backend cuda -i "$shm/ks.mov" -f null -)"
+    rm -f "$src" "$shm/ks.mov" "$shm/nv.mov"
+}
+
+say ""
+say "== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same frames)"
+bench_ff hq_1080     1920x1080 yuv422p10le 120 "-profile:v hq"
+bench_ff proxy_1080  1920x1080 yuv422p10le 120 "-profile:v proxy"
+bench_ff hq_2160     3840x2160 yuv422p10le 60  "-profile:v hq"
+bench_ff 4444a_2160  3840x2160 yuva444p10le 30 "-profile:v 4444"
+bench_ff hq_1080i    1920x1080 yuv422p10le 120 "-profile:v hq -flags +ildct" setfield=tff
+
+say ""
+say "done. logs: $logs"
