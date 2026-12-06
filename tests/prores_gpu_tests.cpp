@@ -4,7 +4,7 @@
  *
  *   prores_gpu_tests verify [--quick]   every case must give identical
  *                                       packets (encode) and samples (decode)
- *   prores_gpu_tests bench [WxH] [frames]
+ *   prores_gpu_tests bench [WxH] [frames] [yuv422p10|yuva444p10]
  *
  * Needs a CUDA device. tools/gpu_bench.sh also runs `verify` with
  * NVPRORES_CUDA_GRAPHS=0 and with NVPRORES_CUDA_PACKET_BYTES=4096 (every
@@ -561,11 +561,13 @@ double now()
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-int bench(int w, int h, int frames)
+// fmt: yuv422p10 (HQ) or yuva444p10 (4444 with 16-bit alpha)
+int bench(int w, int h, int frames, int fmt)
 {
-    std::printf("bench %dx%d yuv422p10 HQ, %d frames\n", w, h, frames);
+    const bool alpha = fmt == NVPRORES_FMT_YUVA444P10;
+    std::printf("bench %dx%d %s %s, %d frames\n", w, h, fmt_name(fmt), alpha ? "4444" : "HQ", frames);
     std::vector<Image> imgs;
-    for (int f = 0; f < 4; f++) imgs.push_back(make_image(NVPRORES_FMT_YUV422P10, w, h, f));
+    for (int f = 0; f < 4; f++) imgs.push_back(make_image(fmt, w, h, f));
     for (int backend : { NVPRORES_BACKEND_CPU, NVPRORES_BACKEND_CUDA }) {
         if (backend == NVPRORES_BACKEND_CUDA && nvprores_cuda_device_count() <= 0) {
             std::printf("  cuda: no device\n");
@@ -575,10 +577,10 @@ int bench(int w, int h, int frames)
         nvprores_encode_params_default(&p);
         p.width = w;
         p.height = h;
-        p.profile = NVPRORES_PROFILE_HQ;
+        p.profile = alpha ? NVPRORES_PROFILE_4444 : NVPRORES_PROFILE_HQ;
         p.backend = backend;
         int e = 0;
-        NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+        NvProResEncoder* enc = nvprores_encoder_create(&p, fmt, &e);
         NvProResDecoder* dec = nvprores_decoder_create(backend, 0, 0, &e);
         if (!enc || !dec) {
             std::printf("  %s: create failed (%d)\n", nvprores_backend_name(backend), e);
@@ -587,7 +589,7 @@ int bench(int w, int h, int frames)
         // Host memory as pageable vectors, then (CUDA only) page-locked.
         for (int pinned = 0; pinned < (backend == NVPRORES_BACKEND_CUDA ? 2 : 1); pinned++) {
             const size_t max_pkt = nvprores_encoder_max_frame_size(enc);
-            const size_t img_bytes = nvprores_image_size(NVPRORES_FMT_YUV422P10, w, h);
+            const size_t img_bytes = nvprores_image_size(fmt, w, h);
             std::vector<uint8_t> pkt_v, out_v;
             std::vector<std::vector<uint8_t>> src_v;
             PinnedBuffer pkt_p, out_p, src_p[4];
@@ -613,7 +615,7 @@ int bench(int w, int h, int frames)
             for (int i = 0; i < 4; i++) {
                 uint8_t* b = pinned ? src_p[i].data() : (src_v[i] = imgs[i].buf, src_v[i].data());
                 if (pinned) std::memcpy(b, imgs[i].buf.data(), img_bytes);
-                nvprores_image_fill(&src[i], NVPRORES_FMT_YUV422P10, w, h, b, NVPRORES_MEMORY_HOST);
+                nvprores_image_fill(&src[i], fmt, w, h, b, NVPRORES_MEMORY_HOST);
             }
             size_t n = 0, total = 0;
             nvprores_encode(enc, &src[0], pkt, max_pkt, &n);   // warm up
@@ -629,7 +631,7 @@ int bench(int w, int h, int frames)
             if (backend == NVPRORES_BACKEND_CUDA) {
                 NvProResEncodeParams pa = p;
                 pa.queue_depth = async_depth;
-                NvProResEncoder* ea = nvprores_encoder_create(&pa, NVPRORES_FMT_YUV422P10, &e);
+                NvProResEncoder* ea = nvprores_encoder_create(&pa, fmt, &e);
                 if (ea) {
                     NvProResPacket pk;
                     nvprores_encode_submit(ea, &src[0], nullptr);   // warm up every slot
@@ -652,7 +654,7 @@ int bench(int w, int h, int frames)
                 }
             }
             NvProResImage oi;
-            nvprores_image_fill(&oi, NVPRORES_FMT_YUV422P10, w, h, out, NVPRORES_MEMORY_HOST);
+            nvprores_image_fill(&oi, fmt, w, h, out, NVPRORES_MEMORY_HOST);
             nvprores_decode(dec, pkt, n, &oi);
             t0 = now();
             for (int f = 0; f < frames; f++) nvprores_decode(dec, pkt, n, &oi);
@@ -684,8 +686,17 @@ int main(int argc, char** argv)
         int w = 1920, h = 1080, frames = 30;
         if (argc > 2) std::sscanf(argv[2], "%dx%d", &w, &h);
         if (argc > 3) frames = std::atoi(argv[3]);
-        return bench(w, h, frames);
+        int fmt = NVPRORES_FMT_YUV422P10;
+        if (argc > 4) {
+            if (std::string(argv[4]) == "yuva444p10") {
+                fmt = NVPRORES_FMT_YUVA444P10;
+            } else if (std::string(argv[4]) != "yuv422p10") {
+                std::fprintf(stderr, "bench format: yuv422p10 or yuva444p10\n");
+                return 2;
+            }
+        }
+        return bench(w, h, frames, fmt);
     }
-    std::fprintf(stderr, "usage: %s verify [--quick] | bench [WxH] [frames]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s verify [--quick] | bench [WxH] [frames] [yuv422p10|yuva444p10]\n", argv[0]);
     return 2;
 }

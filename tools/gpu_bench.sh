@@ -169,9 +169,10 @@ fi
 # ------------------------------------------------------------- 5. speed
 say ""
 say "== speed: library API (encode from / decode to host memory)"
-for size in 1920x1080 3840x2160; do
-    "$build/prores_gpu_tests" bench "$size" 60 > "$logs/bench-$size.log" 2>&1
-    sed 's/^/   /' "$logs/bench-$size.log" | tee -a "$report"
+for b in "1920x1080 60 yuv422p10" "3840x2160 60 yuv422p10" "3840x2160 30 yuva444p10"; do
+    set -- $b
+    "$build/prores_gpu_tests" bench "$1" "$2" "$3" > "$logs/bench-$1-$3.log" 2>&1
+    sed 's/^/   /' "$logs/bench-$1-$3.log" | tee -a "$report"
 done
 
 # Same frames through FFmpeg's codecs and prores_cuda, in one binary.
@@ -205,7 +206,10 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
     say "       ... -frames_in_flight 1  $(timeit "$frames" $in -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
     if [ -n "$ff_cuda" ]; then
-        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=p210le,hwupload"
+        # 10-bit 4:2:2 goes up as p210 (exact); other formats as they are
+        local up=$pix
+        [ "$pix" = yuv422p10le ] && up=p210le
+        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=$up,hwupload"
         say "     prores_cuda, CUDA frames   $(timeit "$frames" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
     local elog=$logs/bench-$name.log

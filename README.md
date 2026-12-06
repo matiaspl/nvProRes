@@ -252,16 +252,18 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 - With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
   frames, for example from `hwupload` or NVDEC, and encodes them where they
   are. They must be in the primary CUDA context, so upload with `hwupload`
-  and `-filter_hw_device` (`hwupload_cuda` makes a context of its own). In
-  practice that means 4:2:2 uploaded as p210, named before `hwupload`
-  (FFmpeg may otherwise pick yuv422p16, which the encoder does not take).
-  p216 is accepted too, but FFmpeg's conversion to it changes the 10-bit
-  values, so the packets need not match `prores_ks`. FFmpeg's CUDA frames
-  have no 4:4:4 format with alpha.
+  and `-filter_hw_device` (`hwupload_cuda` makes a context of its own, and
+  takes only a few formats). Name the upload format: `yuva444p10le` (4444
+  with alpha), `yuv444p10le`, or `p210le` for 10-bit 4:2:2 (FFmpeg may
+  otherwise pick yuv422p16, which the encoder does not take). p216 is
+  accepted too, but FFmpeg's conversion to it changes the 10-bit values,
+  so the packets need not match `prores_ks`.
 
   ```sh
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
          -i in.mov -vf format=p210le,hwupload -c:v prores_cuda out.mov
+  ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
+         -i alpha.mov -vf format=yuva444p10le,hwupload -c:v prores_cuda -profile:v 4444 out.mov
   ```
 - The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
   yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the

@@ -15,9 +15,9 @@
  * in the device's primary CUDA context
  * (-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu with the
  * hwupload filter; hwupload_cuda makes a context of its own). Their software
- * format must be p210/p216 (name it: format=p210le,hwupload) or one of the
- * three software formats; FFmpeg's CUDA frames have no 4:4:4 format with
- * alpha.
+ * format must be one of the three software formats (yuva444p10 for 4444
+ * with alpha) or p210/p216; name it before the upload, e.g.
+ * format=yuva444p10le,hwupload or format=p210le,hwupload.
  */
 #include "config.h"
 

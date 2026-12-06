@@ -90,6 +90,8 @@ case " $backends " in
         # samples exactly; FFmpeg's conversion to p216 does not.
         run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
         run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
+        run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"
+        run_hw hw_xq_a8   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff,format=yuva444p10le" 6 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
     else
         echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
     fi ;;
