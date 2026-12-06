@@ -23,8 +23,7 @@
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #if CONFIG_CUDA
-#include <ffnvcodec/dynlink_cuda.h>   /* CUDA types for hwcontext_cuda.h */
-#include "libavutil/hwcontext_cuda.h"
+#include "libavutil/hwcontext_cuda_internal.h"   /* the device's flags, as nvdec.c */
 #endif
 
 #include "avcodec.h"
@@ -161,7 +160,7 @@ static int init_cuda_frames(AVCodecContext* avctx)
                av_get_pix_fmt_name(fc->sw_format), "yuv422p10le, yuv444p10le or yuva444p10le");
         return AVERROR(EINVAL);
     }
-    if (!(hw->flags & AV_CUDA_USE_PRIMARY_CONTEXT)) {
+    if (!hw->internal || !(hw->internal->flags & AV_CUDA_USE_PRIMARY_CONTEXT)) {
         av_log(avctx, AV_LOG_ERROR, "CUDA frames must be in the primary context: "
                "-init_hw_device cuda=cu:0,primary_ctx=1\n");
         return AVERROR(EINVAL);
