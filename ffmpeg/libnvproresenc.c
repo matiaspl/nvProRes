@@ -216,7 +216,7 @@ static av_cold int nvpr_encode_init(AVCodecContext* avctx)
     /* auto: CUDA frames keep the GPU busier with more frames at once (one
      * 1080p frame does not fill it); host frames are limited by the copy
      * into page-locked memory, which more frames do not help. Measured on
-     * an RTX 4000 Ada: 1080p CUDA frames reach 92-95% of FFmpeg's own
+     * an RTX 4000 Ada: 1080p CUDA frames reach ~90% of FFmpeg's own
      * upload rate at 8, 60-65% at 3. About 30 MB per frame at 1080p, 130 MB
      * at 2160p 4444. */
     if (s->depth <= 0) s->depth = s->memory == NVPRORES_MEMORY_DEVICE ? 8 : 3;

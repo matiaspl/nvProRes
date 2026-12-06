@@ -88,6 +88,9 @@ Point-in-time measurements, each tied to a commit and a machine:
   encoder frames in flight, threaded staging, CUDA frames (4444 + alpha
   included). Library encode 1.9-2.6x faster; through FFmpeg, 1080p HQ
   reaches 187-210 fps from host frames and 243 fps from CUDA frames
+- [2026-12-06, RTX 4000 Ada, CUDA frames](docs/benchmarks/2026-12-06-rtx4000ada-hwupload.md):
+  CUDA frames at 88-103% of FFmpeg's own hwupload rate (1080p HQ
+  595-637 fps), except noisy 2160p 4444 + alpha
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
