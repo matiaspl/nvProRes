@@ -8,6 +8,11 @@
  *
  *   encode  [upload] unpack | graph: fdct .. rate control .. layout .. encode
  *           | copy-out of the frame (its size is read on the device) | sync
+ *
+ * The encoder keeps up to queue_depth frames in flight (submit/retrieve):
+ * each frame slot has its own stream, graph and buffers, so the host copy
+ * of one frame overlaps the GPU work of the others. The synchronous
+ * encode() uses slot 0.
  *   decode  packet upload | graph: clear, tables, entropy, idct, alpha
  *           [, pack] | [pack] | download | sync
  *
@@ -22,10 +27,15 @@
  */
 #include "pr_backend.h"
 #include "pr_cuda.h"
+#include "pr_threads.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <new>
+#include <thread>
 #include <vector>
 
 namespace nvpr {
@@ -304,18 +314,36 @@ public:
         return true;
     }
 
-    int upload(const ImageDesc& src, cudaStream_t s)
+    // pool, if given, splits the CPU copy into page-locked memory across
+    // threads (a band at a time, so the copy still overlaps the DMA).
+    int upload(const ImageDesc& src, cudaStream_t s, ThreadPool* pool = nullptr)
     {
         if (!image_pinned(src) && host_.ensure(total_)) {
             const int h = src.height, band = (h + kBands - 1) / kBands;
+            size_t row_bytes = 0;
+            for (int i = 0; i < planes_; i++)
+                row_bytes += (size_t)plane_row_bytes(src.format, src.width, i);
+            // below ~256 KB per band the threads cost more than they save
+            const int parts = pool && row_bytes * band >= ((size_t)256 << 10)
+                                  ? std::min(pool->size(), band) : 1;
             for (int y0 = 0; y0 < h; y0 += band) {
                 const int rows = std::min(band, h - y0);
+                auto copy_rows = [&](int part) {
+                    const int a = rows * part / parts, b = rows * (part + 1) / parts;
+                    for (int i = 0; i < planes_; i++) {
+                        const size_t rb = (size_t)plane_row_bytes(src.format, src.width, i);
+                        uint8_t* stage = host_.as<uint8_t>() + offset_[i] + (size_t)y0 * pitch_[i];
+                        for (int y = a; y < b; y++)
+                            std::memcpy(stage + (size_t)y * pitch_[i],
+                                        src.data[i] + (size_t)(y0 + y) * src.linesize[i], rb);
+                    }
+                };
+                if (parts > 1)
+                    pool->parallel_for(parts, copy_rows);
+                else
+                    copy_rows(0);
                 for (int i = 0; i < planes_; i++) {
-                    const size_t rb = (size_t)plane_row_bytes(src.format, src.width, i);
                     uint8_t* stage = host_.as<uint8_t>() + offset_[i] + (size_t)y0 * pitch_[i];
-                    for (int y = 0; y < rows; y++)
-                        std::memcpy(stage + (size_t)y * pitch_[i],
-                                    src.data[i] + (size_t)(y0 + y) * src.linesize[i], rb);
                     CK(cudaMemcpyAsync(desc_.data[i] + (size_t)y0 * pitch_[i], stage,
                                        (size_t)rows * pitch_[i], cudaMemcpyHostToDevice, s));
                 }
@@ -400,103 +428,64 @@ size_t initial_packet_bytes(const EncGeom& g)
     return std::min(max_frame_size(g), (size_t)4 << 20);
 }
 
+// Staging copies use at most this many threads unless params.threads asks
+// for more.
+int staging_threads(int threads)
+{
+    if (threads > 0) return threads;
+    return (int)std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+}
+
 class CudaEncoder final : public EncoderBackend {
 public:
-    CudaEncoder(const EncoderConfig& cfg, int device) : cfg_(cfg), device_(device) {}
+    CudaEncoder(const EncoderConfig& cfg, int device, int threads, int depth)
+        : cfg_(cfg), device_(device), depth_(depth), pool_(staging_threads(threads))
+    {
+        slots_.resize(depth);
+    }
+
+    ~CudaEncoder() override
+    {
+        // queued frames may still be running: let them finish before the
+        // buffers go
+        cudaSetDevice(device_);
+        for (auto& S : slots_)
+            if (S) cudaStreamSynchronize(S->stream.get());
+        cudaGetLastError();
+    }
 
     int init()
     {
         CK(cudaSetDevice(device_));
-        TRY(stream_.create());
         const EncGeom& g = cfg_.g;
         const size_t ns = (size_t)g.total_slices;
-        const int cw = g.chroma_factor == 3 ? g.width : (g.width + 1) / 2;
-        const int widths[4] = { g.width, cw, cw, g.width };
-        const size_t rows = (size_t)gpu::layout_rows(g);
-
         std::vector<SliceGeom> slices = build_slices(g);
         uint8_t tables[gpu::TAB_BYTES];
         std::memcpy(tables + gpu::TAB_SCAN, cfg_.scan, 64);
         std::memcpy(tables + gpu::TAB_LUMA, cfg_.luma_mat, 64);
         std::memcpy(tables + gpu::TAB_CHROMA, cfg_.chroma_mat, 64);
-
-        bool ok = tables_.ensure(sizeof(tables)) && slices_.ensure(ns * sizeof(SliceGeom)) &&
-                  est_.ensure(ns * sizeof(SliceEst), true) &&
-                  qest_.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
-                  work_.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
-                  work_count_.ensure(2 * sizeof(int)) && qall_.ensure(ns * sizeof(int)) && alpha_est_.ensure(ns * sizeof(int)) &&
-                  nodes_.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) * TRELLIS_WIDTH *
-                                sizeof(TrellisNode)) &&
-                  slot_.ensure(ns * sizeof(int)) && quant_.ensure(ns * sizeof(int)) &&
-                  size_.ensure(ns * sizeof(uint32_t)) &&
-                  row_size_.ensure(rows * sizeof(uint32_t)) &&
-                  row_start_.ensure(rows * sizeof(uint32_t)) &&
-                  header_.ensure(sizeof(cfg_.frame_header)) && result_.ensure(4 * sizeof(uint32_t)) &&
-                  res_host_.ensure(4 * sizeof(uint32_t)) &&
-                  // grown on demand: the layout pass knows the exact size
-                  packet_.ensure(initial_packet_bytes(g));
-        for (int p = 0; ok && p < 3; p++)
-            ok = coeff_[p].ensure(ns * g.max_blocks[p] * 64 * sizeof(int16_t), true);
-        for (int p = 0; ok && p < 4; p++) {
-            if (p == 3 && !g.alpha_bits) break;
-            ok = planes_[p].ensure((size_t)gpu::plane_stride(widths[p]) * g.height *
-                                   sizeof(uint16_t), true);
-        }
-        if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
+        if (!tables_.ensure(sizeof(tables)) || !slices_.ensure(ns * sizeof(SliceGeom)) ||
+            !header_.ensure(sizeof(cfg_.frame_header)))
+            return NVPRORES_ERR_OUT_OF_MEMORY;
         CK(cudaMemcpy(tables_.as<void>(), tables, sizeof(tables), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(slices_.as<void>(), slices.data(), ns * sizeof(SliceGeom),
                       cudaMemcpyHostToDevice));
         CK(cudaMemcpy(header_.as<void>(), cfg_.frame_header, sizeof(cfg_.frame_header),
                       cudaMemcpyHostToDevice));
-
-        gpu::EncParams& P = params_;
-        std::memset(&P, 0, sizeof(P));
-        P.g = g;
-        P.tables = tables_.as<uint8_t>();
-        P.slices = slices_.as<SliceGeom>();
-        for (int p = 0; p < 4; p++) {
-            P.planes.p[p] = planes_[p].as<uint16_t>();
-            P.planes.stride[p] = gpu::plane_stride(widths[p]);
-        }
-        P.planes.cw = cw;
-        for (int p = 0; p < 3; p++) P.coeff[p] = coeff_[p].as<int16_t>();
-        P.est = est_.as<SliceEst>();
-        P.qest = qest_.as<int>();
-        P.work = work_.as<int>();
-        P.work_count = work_count_.as<int>();
-        P.qall = qall_.as<int>();
-        // 4 blocks of 128 threads per SM and plane: full occupancy.
-        int sms = 0;
-        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_));
-        P.work_blocks = 4 * (sms > 0 ? sms : 1);
-        P.alpha_est = alpha_est_.as<int>();
-        P.nodes = nodes_.as<TrellisNode>();
-        P.slot = slot_.as<int>();
-        P.quant = quant_.as<int>();
-        P.size = size_.as<uint32_t>();
-        P.row_size = row_size_.as<uint32_t>();
-        P.row_start = row_start_.as<uint32_t>();
-        P.frame_header = header_.as<uint8_t>();
-        P.frame_header_len = cfg_.frame_header_len;
-        P.result = result_.as<uint32_t>();
-        return NVPRORES_OK;
+        CK(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device_));
+        // Slot 0 now, so running out of memory shows at create time; the
+        // others when a frame first needs them.
+        return slot(0) ? NVPRORES_OK : last_slot_error_;
     }
 
     int encode(const ImageDesc& img, bool img_device, uint8_t* dst, size_t capacity,
                bool dst_device, size_t* bytes) override
     {
         CK(cudaSetDevice(device_));
-        cudaStream_t s = stream_.get();
-        const EncGeom& g = cfg_.g;
-
-        ImageDesc src = img;
-        if (!img_device) {
-            if (!staging_.ensure(img.format, img.width, img.height)) return NVPRORES_ERR_OUT_OF_MEMORY;
-            TRY(staging_.upload(img, s));
-            src = staging_.desc();
-        }
-        gpu::launch_unpack(src, params_.planes, g.height, s);
-        CK(cudaGetLastError());
+        Slot* S = slot(0);   // the API layer calls this only with nothing queued
+        if (!S) return last_slot_error_;
+        cudaStream_t s = S->stream.get();
+        TRY(start(*S, img, img_device));
 
         // Where the finished frame goes: the caller's device buffer, the
         // caller's page-locked host buffer, or our page-locked buffer.
@@ -508,42 +497,209 @@ public:
         }
 
         for (int attempt = 0;; attempt++) {
-            gpu::EncParams P = params_;
-            P.dst = packet_.as<uint8_t>();
-            P.capacity = packet_.size();
-            TRY(core_.run(s, Key().add(P), [&] { return record_core(P, s); }));
-
             uint64_t target_cap = capacity;
             if (via_stage) {
-                if (!host_packet_.ensure(packet_.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
-                target = host_packet_.dev<uint8_t>();
-                target_cap = std::min<uint64_t>(capacity, host_packet_.size());
+                if (!S->host_packet.ensure(S->packet.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
+                target = S->host_packet.dev<uint8_t>();
+                target_cap = std::min<uint64_t>(capacity, S->host_packet.size());
             }
-            gpu::launch_copy_out(P.dst, P.capacity, target, target_cap, P.result, s);
-            CK(cudaGetLastError());
-            CK(cudaMemcpyAsync(res_host_.as<void>(), P.result, 3 * sizeof(uint32_t),
-                               cudaMemcpyDeviceToHost, s));
+            TRY(code(*S, target, target_cap));
             CK(cudaStreamSynchronize(s));
-            const uint32_t* res = res_host_.as<uint32_t>();
+            const uint32_t* res = S->res_host.as<uint32_t>();
             if (res[1]) return (int)res[1];
             if (res[0] > capacity) {
                 *bytes = res[0];
                 return NVPRORES_ERR_BUFFER_TOO_SMALL;
             }
-            if (res[0] > P.capacity) {
+            if (res[0] > S->packet.size()) {
                 // Larger than the device packet buffer: grow it and code the
                 // frame again from the same transformed planes.
                 if (attempt) return NVPRORES_ERR_CUDA;
-                if (!packet_.ensure((size_t)res[0] + res[0] / 4)) return NVPRORES_ERR_OUT_OF_MEMORY;
+                if (!S->packet.ensure((size_t)res[0] + res[0] / 4)) return NVPRORES_ERR_OUT_OF_MEMORY;
                 continue;
             }
-            if (via_stage) std::memcpy(dst, host_packet_.as<uint8_t>(), res[0]);
+            if (via_stage) std::memcpy(dst, S->host_packet.as<uint8_t>(), res[0]);
+            *bytes = res[0];
+            return res[2] ? NVPRORES_ERR_INVALID_DATA : NVPRORES_OK;
+        }
+    }
+
+    bool supports_async() const override { return true; }
+
+    int submit(const ImageDesc& img, bool img_device) override
+    {
+        if ((int)queue_.size() >= depth_) return NVPRORES_ERR_AGAIN;
+        CK(cudaSetDevice(device_));
+        const int i = next_;
+        Slot* S = slot(i);
+        if (!S) return last_slot_error_;
+        TRY(start(*S, img, img_device));
+        if (!S->host_packet.ensure(S->packet.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
+        TRY(code(*S, S->host_packet.dev<uint8_t>(), S->host_packet.size()));
+        CK(cudaEventRecord(S->done, S->stream.get()));
+        queue_.push_back(i);
+        next_ = (i + 1) % depth_;
+        return NVPRORES_OK;
+    }
+
+    int retrieve(bool wait, const uint8_t** data, size_t* bytes) override
+    {
+        if (queue_.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
+        CK(cudaSetDevice(device_));
+        Slot& S = *slots_[queue_.front()];
+        if (!wait) {
+            cudaError_t q = cudaEventQuery(S.done);
+            if (q == cudaErrorNotReady) {
+                cudaGetLastError();
+                return NVPRORES_ERR_AGAIN;
+            }
+        }
+        queue_.pop_front();   // from here on the frame is consumed
+        CK(cudaEventSynchronize(S.done));
+        for (int attempt = 0;; attempt++) {
+            const uint32_t* res = S.res_host.as<uint32_t>();
+            if (res[1]) return (int)res[1];
+            if (res[0] > S.packet.size() || res[0] > S.host_packet.size()) {
+                // As in encode(): grow and code again from the planes, which
+                // are still in this slot.
+                if (attempt) return NVPRORES_ERR_CUDA;
+                if (!S.packet.ensure((size_t)res[0] + res[0] / 4) ||
+                    !S.host_packet.ensure(S.packet.size()))
+                    return NVPRORES_ERR_OUT_OF_MEMORY;
+                TRY(code(S, S.host_packet.dev<uint8_t>(), S.host_packet.size()));
+                CK(cudaStreamSynchronize(S.stream.get()));
+                continue;
+            }
+            *data = S.host_packet.as<uint8_t>();
             *bytes = res[0];
             return res[2] ? NVPRORES_ERR_INVALID_DATA : NVPRORES_OK;
         }
     }
 
 private:
+    // Everything one frame in flight needs.
+    struct Slot {
+        Stream stream;
+        cudaEvent_t done = nullptr;   // recorded after the frame's last work
+        GraphCache core;
+        gpu::EncParams params;
+        DevBuf est, qest, work, work_count, qall, alpha_est, nodes, slot, quant, size, row_size,
+            row_start, result, packet;
+        DevBuf coeff[3], planes[4];
+        PinnedBuf res_host, host_packet;
+        StagingImage staging;
+        ~Slot()
+        {
+            if (done) cudaEventDestroy(done);
+        }
+    };
+
+    // Slot i, created on first use; null on failure (last_slot_error_).
+    Slot* slot(int i)
+    {
+        if (slots_[i]) return slots_[i].get();
+        std::unique_ptr<Slot> S(new (std::nothrow) Slot);
+        last_slot_error_ = S ? init_slot(*S) : NVPRORES_ERR_OUT_OF_MEMORY;
+        if (last_slot_error_) return nullptr;
+        slots_[i] = std::move(S);
+        return slots_[i].get();
+    }
+
+    int init_slot(Slot& S)
+    {
+        TRY(S.stream.create());
+        CK(cudaEventCreateWithFlags(&S.done, cudaEventDisableTiming));
+        const EncGeom& g = cfg_.g;
+        const size_t ns = (size_t)g.total_slices;
+        const int cw = g.chroma_factor == 3 ? g.width : (g.width + 1) / 2;
+        const int widths[4] = { g.width, cw, cw, g.width };
+        const size_t rows = (size_t)gpu::layout_rows(g);
+
+        bool ok = S.est.ensure(ns * sizeof(SliceEst), true) &&
+                  S.qest.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
+                  S.work.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
+                  S.work_count.ensure(2 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
+                  S.alpha_est.ensure(ns * sizeof(int)) &&
+                  S.nodes.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) *
+                                 TRELLIS_WIDTH * sizeof(TrellisNode)) &&
+                  S.slot.ensure(ns * sizeof(int)) && S.quant.ensure(ns * sizeof(int)) &&
+                  S.size.ensure(ns * sizeof(uint32_t)) &&
+                  S.row_size.ensure(rows * sizeof(uint32_t)) &&
+                  S.row_start.ensure(rows * sizeof(uint32_t)) &&
+                  S.result.ensure(4 * sizeof(uint32_t)) && S.res_host.ensure(4 * sizeof(uint32_t)) &&
+                  // grown on demand: the layout pass knows the exact size
+                  S.packet.ensure(initial_packet_bytes(g));
+        for (int p = 0; ok && p < 3; p++)
+            ok = S.coeff[p].ensure(ns * g.max_blocks[p] * 64 * sizeof(int16_t), true);
+        for (int p = 0; ok && p < 4; p++) {
+            if (p == 3 && !g.alpha_bits) break;
+            ok = S.planes[p].ensure((size_t)gpu::plane_stride(widths[p]) * g.height *
+                                    sizeof(uint16_t), true);
+        }
+        if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
+
+        gpu::EncParams& P = S.params;
+        std::memset(&P, 0, sizeof(P));
+        P.g = g;
+        P.tables = tables_.as<uint8_t>();
+        P.slices = slices_.as<SliceGeom>();
+        for (int p = 0; p < 4; p++) {
+            P.planes.p[p] = S.planes[p].as<uint16_t>();
+            P.planes.stride[p] = gpu::plane_stride(widths[p]);
+        }
+        P.planes.cw = cw;
+        for (int p = 0; p < 3; p++) P.coeff[p] = S.coeff[p].as<int16_t>();
+        P.est = S.est.as<SliceEst>();
+        P.qest = S.qest.as<int>();
+        P.work = S.work.as<int>();
+        P.work_count = S.work_count.as<int>();
+        P.qall = S.qall.as<int>();
+        // 4 blocks of 128 threads per SM and plane: full occupancy.
+        P.work_blocks = 4 * (sms_ > 0 ? sms_ : 1);
+        P.alpha_est = S.alpha_est.as<int>();
+        P.nodes = S.nodes.as<TrellisNode>();
+        P.slot = S.slot.as<int>();
+        P.quant = S.quant.as<int>();
+        P.size = S.size.as<uint32_t>();
+        P.row_size = S.row_size.as<uint32_t>();
+        P.row_start = S.row_start.as<uint32_t>();
+        P.frame_header = header_.as<uint8_t>();
+        P.frame_header_len = cfg_.frame_header_len;
+        P.result = S.result.as<uint32_t>();
+        return NVPRORES_OK;
+    }
+
+    // Upload (host images) and unpack into the slot's planes.
+    int start(Slot& S, const ImageDesc& img, bool img_device)
+    {
+        cudaStream_t s = S.stream.get();
+        ImageDesc src = img;
+        if (!img_device) {
+            if (!S.staging.ensure(img.format, img.width, img.height)) return NVPRORES_ERR_OUT_OF_MEMORY;
+            TRY(S.staging.upload(img, s, &pool_));
+            src = S.staging.desc();
+        }
+        gpu::launch_unpack(src, S.params.planes, cfg_.g.height, s);
+        CK(cudaGetLastError());
+        return NVPRORES_OK;
+    }
+
+    // Code the slot's planes into its packet buffer, copy the frame to
+    // target when it fits target_cap, and read the result words back.
+    int code(Slot& S, uint8_t* target, uint64_t target_cap)
+    {
+        cudaStream_t s = S.stream.get();
+        gpu::EncParams P = S.params;
+        P.dst = S.packet.as<uint8_t>();
+        P.capacity = S.packet.size();
+        TRY(S.core.run(s, Key().add(P), [&] { return record_core(P, s); }));
+        gpu::launch_copy_out(P.dst, P.capacity, target, target_cap, P.result, s);
+        CK(cudaGetLastError());
+        CK(cudaMemcpyAsync(S.res_host.as<void>(), P.result, 3 * sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost, s));
+        return NVPRORES_OK;
+    }
+
     // Everything from the unpacked planes to the coded packet.
     int record_core(const gpu::EncParams& P, cudaStream_t s)
     {
@@ -563,14 +719,14 @@ private:
 
     EncoderConfig cfg_;
     int device_;
-    Stream stream_;
-    gpu::EncParams params_;
-    DevBuf tables_, slices_, est_, qest_, work_, work_count_, qall_, alpha_est_, nodes_, slot_, quant_, size_, row_size_, row_start_,
-        header_, result_, packet_;
-    DevBuf coeff_[3], planes_[4];
-    PinnedBuf res_host_, host_packet_;
-    StagingImage staging_;
-    GraphCache core_;
+    int depth_;
+    int sms_ = 0;
+    DevBuf tables_, slices_, header_;   // shared by all slots, read-only
+    std::vector<std::unique_ptr<Slot>> slots_;
+    int last_slot_error_ = NVPRORES_OK;
+    std::deque<int> queue_;             // queued slots, oldest first
+    int next_ = 0;                      // slot for the next submit
+    ThreadPool pool_;                   // staging copies
 };
 
 // ------------------------------------------------------------- decoder
@@ -717,10 +873,12 @@ bool select_device(int device, int* err)
 
 } // namespace
 
-std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device, int* err)
+std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device, int threads,
+                                                    int queue_depth, int* err)
 {
     if (!select_device(device, err)) return nullptr;
-    std::unique_ptr<CudaEncoder> enc(new CudaEncoder(cfg, device));
+    queue_depth = std::min(std::max(queue_depth, 1), kMaxQueueDepth);
+    std::unique_ptr<CudaEncoder> enc(new CudaEncoder(cfg, device, threads, queue_depth));
     int e = enc->init();
     if (err) *err = e;
     if (e) return nullptr;
