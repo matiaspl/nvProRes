@@ -365,6 +365,17 @@ void test_controls()
           "vendor");
     CHECK(fi.color_primaries == 9 && fi.color_trc == 16 && fi.color_matrix == 9, "colours %d %d %d",
           fi.color_primaries, fi.color_trc, fi.color_matrix);
+    // codes ProRes does not define are written unchanged (FFmpeg 9.1)
+    p.color_primaries = 4;
+    p.color_trc = 4;
+    p.color_matrix = 4;
+    pkt = encode(p, src.img, &e);
+    CHECK(nvprores_probe(pkt.data(), pkt.size(), &fi) == 0 && fi.color_primaries == 4 &&
+          fi.color_trc == 4 && fi.color_matrix == 4, "raw colours %d %d %d", fi.color_primaries,
+          fi.color_trc, fi.color_matrix);
+    p.color_trc = 256;
+    pkt = encode(p, src.img, &e);
+    CHECK(e == NVPRORES_ERR_INVALID_PARAMETER, "colour code 256 accepted");
     std::printf("controls ok\n");
 }
 

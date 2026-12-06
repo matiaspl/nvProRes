@@ -145,30 +145,6 @@ static int popcount(unsigned v) { return __builtin_popcount(v); }
 
 static void put_be16(uint8_t*& p, int v) { *p++ = (uint8_t)(v >> 8); *p++ = (uint8_t)v; }
 
-static int map_primaries(int v)
-{
-    switch (v) {
-    case 0: case 1: case 2: case 5: case 6: case 9: case 11: case 12: return v;
-    default: return 2;
-    }
-}
-static int map_trc(int v)
-{
-    switch (v) {
-    case 0: case 1: case 2: case 16: case 18: return v;
-    case 6: case 14: case 15: return 1;
-    default: return 2;
-    }
-}
-static int map_matrix(int v)
-{
-    switch (v) {
-    case 0: case 1: case 2: case 6: case 9: return v;
-    case 5: return 6;
-    default: return 2;
-    }
-}
-
 int build_encoder_config(const NvProResEncodeParams& p, int input_format, EncoderConfig* cfg)
 {
     if (!format_valid(input_format)) return NVPRORES_ERR_UNSUPPORTED_FORMAT;
@@ -182,6 +158,8 @@ int build_encoder_config(const NvProResEncodeParams& p, int input_format, Encode
         return NVPRORES_ERR_INVALID_PARAMETER;
     if (p.qscale < 0 || p.qscale > 64) return NVPRORES_ERR_INVALID_PARAMETER;
     if (p.interlace < 0 || p.interlace > 2) return NVPRORES_ERR_INVALID_PARAMETER;
+    for (int c : { p.color_primaries, p.color_trc, p.color_matrix })
+        if (c < 0 || c > 255) return NVPRORES_ERR_INVALID_PARAMETER;
 
     FormatInfo fi = format_info(input_format);
     int is444 = fi.chroma_444 == 1;
@@ -278,9 +256,12 @@ int build_encoder_config(const NvProResEncodeParams& p, int input_format, Encode
     if (interlaced) flags |= g.tff ? 0x04 : 0x08;
     *b++ = flags;
     *b++ = 0;
-    *b++ = (uint8_t)map_primaries(p.color_primaries);
-    *b++ = (uint8_t)map_trc(p.color_trc);
-    *b++ = (uint8_t)map_matrix(p.color_matrix);
+    // Written as given, as prores_ks in FFmpeg 9.1 does. (FFmpeg after 9.1
+    // maps codes ProRes does not define to "unspecified"; callers that want
+    // that do it before passing the values in.)
+    *b++ = (uint8_t)p.color_primaries;
+    *b++ = (uint8_t)p.color_trc;
+    *b++ = (uint8_t)p.color_matrix;
     *b++ = (uint8_t)(alpha_bits >> 3);
     *b++ = 0;
     if (qsel != NVPRORES_QMAT_DEFAULT) {

@@ -138,7 +138,8 @@ typedef struct NvProResEncodeParams {
     int quant_matrix;    /* NVPRORES_QMAT_*, default AUTO */
     int qscale;          /* 0 = rate control (default), 1..64 = constant quantiser */
     int interlace;       /* NVPRORES_PROGRESSIVE / _INTERLACED_TFF / _BFF */
-    int color_primaries; /* ISO/IEC 23091-4 codes; 2 = unspecified (default) */
+    int color_primaries; /* ISO/IEC 23091-4 codes, 0..255, written to the frame header
+                          * unchanged; 2 = unspecified (default) */
     int color_trc;
     int color_matrix;
     char vendor[4];      /* default "Lavc" (as FFmpeg) */

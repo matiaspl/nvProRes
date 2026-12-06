@@ -12,10 +12,11 @@ encoder and the `prores` decoder. The architecture follows
 - a test suite that requires the backends to agree byte for byte
 - an FFmpeg wrapper patched in with `apply.sh`
 
-Output is defined by FFmpeg:
+Output is defined by the latest FFmpeg release, **9.1**, which is the oracle
+for every test:
 
-- **encoder:** packets are byte-identical to `prores_ks` (FFmpeg 9.1 / master)
-  for the same options, on both backends;
+- **encoder:** packets are byte-identical to `prores_ks` for the same
+  options, on both backends;
 - **decoder:** samples are identical to FFmpeg's `prores` decoder with its C
   IDCT, on both backends.
 
@@ -67,8 +68,9 @@ in three ways:
 3. Under the emulator, `prores_emu_tests verify` passes 17 cases (Proxy to
    4444 XQ, alpha, interlacing, all input formats, 1x1 to 3840x2160, damaged
    streams, device-memory paths) with packets and samples identical to the
-   CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 23
-   of 23 cases against FFmpeg master.
+   CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 25
+   of 25 cases against FFmpeg 9.1, and so does the FFmpeg wrapper's test
+   (`ffmpeg/test_wrapper.sh`) with `-backend cuda`.
 
 The emulator checks the logic, not GPU timing or memory behaviour. Run
 `prores_gpu_tests verify` and `prores_gpu_tests bench` on a real device
@@ -188,10 +190,25 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
 - Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+- The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
+  yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the
+  same way for both encoders. The C API takes 12-bit, P210/P216, V210 and
+  UYVY directly.
+- Colour tags behave as in 9.1. The encoder writes each frame's primaries,
+  transfer and matrix codes unchanged. The decoder exports the header values
+  unchanged.
 
-`apply.sh` has been tested against FFmpeg master (December 2026). There,
-`prores_cuda` produced packets identical to `prores_ks` and pictures
-identical to `prores -cpuflags 0`, including interlaced 4444 with alpha.
+```sh
+ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
+```
+
+On FFmpeg 9.1, `test_wrapper.sh` passes all 10 cases on both backends:
+- 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
+- alpha with 8 or 16 bits, interlaced TFF and BFF
+- fixed qscale, colour tags, vendor and quantiser matrix
+- decoded samples, pixel format and colour tags matching `prores -cpuflags 0`
+
+`apply.sh` also applies to FFmpeg master (December 2026).
 
 ## Tests
 
@@ -200,17 +217,22 @@ identical to `prores -cpuflags 0`, including interlaced 4444 with alpha.
 | `prores_tests` | API, parameter validation, round-trip quality for every profile, alpha, interlacing, format equivalence (the same picture via P210, V210 and 12-bit input gives the same stream), fixed-qscale headers, thread-count independence, damaged and truncated packets |
 | `prores_emu_tests verify --quick` | CUDA backend on the CPU emulator against the CPU backend: packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams |
 | `prores_gpu_tests verify` / `bench` | the same on a real GPU (exits 77 without one), and throughput |
-| `ffmpeg_parity` | 23 cases against FFmpeg: encode byte-identical to `prores_ks`, decode identical to `prores`, and FFmpeg decodes our `.mov` identically |
+| `ffmpeg_parity` | 25 cases against FFmpeg: encode byte-identical to `prores_ks`, decode identical to `prores`, and FFmpeg decodes our `.mov` identically |
 | `ffmpeg_parity_cuda_emu` | the same through the emulated CUDA backend |
 
 `tests/ffmpeg_parity.sh` uses `$FFMPEG` (default: `ffmpeg` in `PATH`).
 
-- **FFmpeg 9.1 or later, or a git build:** every comparison is strict.
+- **FFmpeg 9.1:** every case, every comparison strict. This is the
+  reference.
+- **Git builds and later releases:** strict, except that the `colour_raw`
+  case is skipped. After 9.1, FFmpeg maps colour codes that ProRes does not
+  define (BT.470M, FCC and so on) to "unspecified". This library, like 9.1,
+  writes them as given.
 - **Older releases:** these wrote different frame-header fields: version 0,
   a `0x40` alpha nibble, and the luma matrix in place of Proxy's chroma
   matrix. They also used other alpha rate control and other field heights
   for odd interlaced frames. Against them the header comparison is lenient
-  and the affected cases are skipped. FFmpeg 6.1: 15 pass, 8 skipped.
+  and the affected cases are skipped. FFmpeg 6.1: 17 pass, 8 skipped.
 
 FFmpeg's reference decode runs with `-cpuflags 0`. FFmpeg's x86 SIMD ProRes
 IDCT is not bit-exact with its own C IDCT when int16 intermediates saturate,

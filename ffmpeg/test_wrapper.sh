@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# Check prores_cuda inside an FFmpeg built with apply.sh against FFmpeg's own
+# ProRes codecs, run by the same binary:
+#   encode  prores_cuda (each backend) == prores_ks, packet for packet
+#   decode  prores_cuda (each backend) == prores -cpuflags 0, sample for
+#           sample, with the same reported pixel format and colour tags
+#
+#   ffmpeg/test_wrapper.sh /path/to/ffmpeg [backends, default "cpu cuda"]
+#
+# The reference is FFmpeg 9.1, the latest release. Sources go through FFmpeg's
+# format negotiation (8-bit, 12-bit, 4:2:0 inputs), so this also checks that
+# both encoders are handed the same frames.
+set -u
+ff=${1:?usage: $0 /path/to/ffmpeg [backends]}
+backends=${2:-cpu cuda}
+work=$(mktemp -d "${TMPDIR:-/tmp}/nvprores_wrapper.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+pass=0 fail=0
+
+pkts() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-32; }
+tags() { $ff $2 -i "$1" -frames:v 1 -f rawvideo -y /dev/null 2>&1 | sed -n 's/.*Stream #0:0.*Video: prores[^,]*, \([^)]*)\).*/\1/p' | head -1; }
+pix()  { $ff -v error $2 -i "$1" -f rawvideo - | md5sum | cut -c1-32; }
+
+# case NAME LAVFI_SOURCE FRAMES "encoder options"
+run() {
+    name=$1 src=$2 frames=$3 opts=$4
+    ok=1
+    $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
+        { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
+    ref=$(pkts "$work/ks.mov")
+    for be in $backends; do
+        if ! $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_cuda -backend "$be" \
+                $opts "$work/nv.mov"; then
+            echo "  $be: encode failed"; ok=0; continue
+        fi
+        [ "$(pkts "$work/nv.mov")" = "$ref" ] || { echo "  $be: packets differ from prores_ks"; ok=0; }
+    done
+    refpix=$(pix "$work/ks.mov" "-cpuflags 0")
+    reftags=$(tags "$work/ks.mov" "-cpuflags 0")
+    for be in $backends; do
+        [ "$(pix "$work/ks.mov" "-c:v prores_cuda -backend $be")" = "$refpix" ] ||
+            { echo "  $be: decoded samples differ"; ok=0; }
+        t=$(tags "$work/ks.mov" "-c:v prores_cuda -backend $be")
+        [ "$t" = "$reftags" ] || { echo "  $be: stream '$t' vs '$reftags'"; ok=0; }
+    done
+    if [ $ok = 1 ]; then echo "ok   $name ($reftags)"; pass=$((pass+1)); else echo "FAIL $name"; fail=$((fail+1)); fi
+}
+
+N="noise=alls=12:allf=t"
+run hq_422p10   "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 3 "-profile:v hq"
+run proxy_8bit  "testsrc2=s=722x406:r=25,format=yuv420p,$N" 2 "-profile:v proxy"
+run lt_12bit    "testsrc2=s=640x360:r=25,format=yuv422p12le,$N" 2 "-profile:v lt -mbs_per_slice 4"
+run std_q       "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 2 "-profile:v standard -q:v 6"
+run 4444_rgb    "testsrc2=s=640x360:r=25,format=gbrp10le,$N" 2 "-profile:v 4444"
+run xq_a8_bff   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff" 2 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
+run alpha_tff   "testsrc2=s=720x576:r=25,format=yuva444p12le,$N,setfield=tff" 2 "-profile:v 4444 -flags +ildct"
+run colour_709  "testsrc2=s=640x360:r=25,format=yuv422p10le,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709" 2 "-profile:v hq"
+run colour_raw  "testsrc2=s=640x360:r=25,format=yuv422p10le,setparams=color_primaries=bt470m:color_trc=bt470m:colorspace=fcc" 2 "-profile:v hq"
+run vendor_qmat "testsrc2=s=320x240:r=25,format=yuv422p10le,$N" 2 "-profile:v hq -quant_mat default -vendor apl0 -bits_per_mb 600"
+
+echo "wrapper: $pass passed, $fail failed"
+[ $fail -eq 0 ]
