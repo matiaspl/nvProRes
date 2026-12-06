@@ -411,6 +411,7 @@ int verify(bool quick)
         { "4444_a8_bff", 360,  243,  NVPRORES_FMT_YUVA444P10,  4, 8,  2, 0, 0, 0,   -2, true },
         { "xq_tff_mbs2", 720,  486,  NVPRORES_FMT_YUV444P12,   5, -1, 1, 2, 0, 0,   -2, false },
         { "xq_a16_q1",   200,  120,  NVPRORES_FMT_YUVA444P10,  5, 16, 0, 0, 1, 0,   -2, true },
+        { "a422_tff",    352,  241,  NVPRORES_FMT_YUVA422P12,  4, 16, 1, 0, 0, 0,   -2, true },
         { "4444_noalpha",256,  144,  NVPRORES_FMT_YUVA444P10,  4, 0,  0, 0, 0, 0,   -2, true },
         { "hq_qmat_def", 320,  180,  NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   6,  true },
         { "uhd_hq",      3840, 2160, NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   -2, false },

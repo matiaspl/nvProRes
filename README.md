@@ -1,0 +1,255 @@
+# nvProRes
+
+An Apple ProRes encoder and decoder library with a CUDA backend and a CPU
+reference backend. Include `<nvprores.h>` and link with `-lnvprores`.
+
+The coding path is a port of FFmpeg's ProRes implementation: the `prores_ks`
+encoder and the `prores` decoder. The architecture follows
+[nvVMX](https://github.com/matiaspl/nvvmx):
+
+- a C API
+- a CPU reference and a CUDA backend behind one interface
+- a test suite that requires the backends to agree byte for byte
+- an FFmpeg wrapper patched in with `apply.sh`
+
+Output is defined by FFmpeg:
+
+- **encoder:** packets are byte-identical to `prores_ks` (FFmpeg 9.1 / master)
+  for the same options, on both backends;
+- **decoder:** samples are identical to FFmpeg's `prores` decoder with its C
+  IDCT, on both backends.
+
+```
+ caller image (host or CUDA memory)
+        |
+   unpack to 10-bit planes ......... k_unpack       thread / sample unit
+        |
+   integer FDCT (jfdctint) ......... k_fdct         thread / 8x8 block
+        |
+   rate control
+     estimate every quantiser ...... k_est_q        thread / (slice, q)
+     overquant search .............. k_overquant    thread / slice
+     per-row trellis ............... k_trellis      thread / MB row
+        |
+   layout: exact slice sizes,
+   offsets, frame/picture headers .. k_layout       one thread
+        |
+   Rice / Exp-Golomb + alpha runs,
+   written into the final packet ... k_encode       thread / (slice, plane)
+        |
+ ProRes frame (host or CUDA memory)
+```
+
+## Status
+
+| Item | State |
+| --- | --- |
+| Profiles Proxy, LT, Standard, HQ, 4444, 4444 XQ | done, `prores_ks`-identical |
+| Rate control: bits per MB with trellis, or fixed qscale | done, `prores_ks`-identical |
+| Alpha (8 and 16 bit), 4:4:4 and 4:2:2 | done |
+| Interlaced (TFF/BFF), odd sizes | done |
+| Input/output: planar 10/12-bit 4:2:2 and 4:4:4 (+alpha), P210, P216, V210, UYVY | done |
+| Decode precision 10 or 12 bit | done (default 12 for 4:4:4 streams, 10 for 4:2:2) |
+| Host or CUDA device memory for images and packets | done (packets in device memory for encode only) |
+| FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
+| CUDA kernels on real hardware | **not yet run on a GPU**, see below |
+
+### What has been verified, and how
+
+No GPU was available when this was written. The CUDA backend has been checked
+in three ways:
+
+1. It compiles with nvcc 13.5 and with clang 18 for sm_75, sm_86 and sm_89.
+   On sm_86 no kernel spills: FDCT and IDCT blocks stay entirely in registers.
+2. The kernels run on the CPU through `tests/cuda_emu`, a small emulation of
+   the CUDA runtime. They are the same `.cu` file, compiled as C++, launched
+   grid by grid.
+3. Under the emulator, `prores_emu_tests verify` passes 17 cases (Proxy to
+   4444 XQ, alpha, interlacing, all input formats, 1x1 to 3840x2160, damaged
+   streams, device-memory paths) with packets and samples identical to the
+   CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 23
+   of 23 cases against FFmpeg master.
+
+The emulator checks the logic, not GPU timing or memory behaviour. Run
+`prores_gpu_tests verify` and `prores_gpu_tests bench` on a real device
+before relying on it. No GPU performance figures are published until then.
+
+The CPU backend runs at the same speed as `prores_ks` because it is the same
+algorithm. On 4 cores, 30 frames of noisy 1080p HQ took 20.4 s against 20.6 s
+for `prores_ks`.
+
+## Build
+
+Requirements: CMake 3.18+, a C++17 compiler, and for CUDA either nvcc or
+clang++ with a CUDA toolkit.
+
+```sh
+# CUDA with nvcc (default when CMake finds a CUDA compiler)
+cmake -S . -B build -DNVPRORES_CUDA_ARCH="75;86;89"
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# CUDA with clang++ (toolkits without nvcc, or nvcc that rejects the host gcc)
+cmake -S . -B build -DNVPRORES_CUDA_CLANG=ON -DNVPRORES_CUDA_PATH=/usr/local/cuda
+
+# CPU only
+cmake -S . -B build -DNVPRORES_WITH_CUDA=OFF
+
+cmake --install build --prefix /usr/local     # library, header, nvprores.pc, prorescli
+```
+
+When no CUDA device is present at run time, `NVPRORES_BACKEND_AUTO` falls back
+to the CPU. Requesting `NVPRORES_BACKEND_CUDA` explicitly returns
+`NVPRORES_ERR_NO_DEVICE`.
+
+Options:
+
+| Option | Default | |
+| --- | --- | --- |
+| `NVPRORES_WITH_CUDA` | ON | build the CUDA backend if a CUDA compiler is found |
+| `NVPRORES_CUDA_ARCH` | `75;86;89` | GPU architectures |
+| `NVPRORES_CUDA_CLANG` / `NVPRORES_CUDA_PATH` | OFF | compile `.cu` with clang++ against this toolkit |
+| `NVPRORES_WITH_TESTS` | ON | tests and `prorescli` |
+| `NVPRORES_CUDA_EMULATION` | ON | also build the CUDA backend on the CPU emulator (tests) |
+
+## API
+
+```c
+#include <nvprores.h>
+
+NvProResEncodeParams p;
+nvprores_encode_params_default(&p);
+p.width = 1920;
+p.height = 1080;
+p.profile = NVPRORES_PROFILE_HQ;          /* or AUTO: 4444 for 4:4:4/alpha input */
+p.interlace = NVPRORES_PROGRESSIVE;
+p.backend = NVPRORES_BACKEND_AUTO;        /* CUDA if present, else CPU */
+
+int err;
+NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_V210, &err);
+
+NvProResImage img;
+nvprores_image_fill(&img, NVPRORES_FMT_V210, 1920, 1080, frame_bytes, NVPRORES_MEMORY_HOST);
+
+size_t cap = nvprores_encoder_max_frame_size(enc), size;
+uint8_t* pkt = malloc(cap);
+err = nvprores_encode(enc, &img, pkt, cap, &size);
+
+NvProResDecoder* dec = nvprores_decoder_create(NVPRORES_BACKEND_AUTO, 0, 0, &err);
+NvProResFrameInfo info;
+nvprores_probe(pkt, size, &info);         /* size, chroma, interlace, alpha, colours */
+err = nvprores_decode(dec, pkt, size, &out_img);
+```
+
+- `img.memory = NVPRORES_MEMORY_DEVICE` passes a CUDA device image, with no
+  host copy.
+- `nvprores_encode_to_device` writes the packet into device memory.
+- `nvprores_device_alloc`, `nvprores_device_copy` and `nvprores_device_free`
+  are convenience wrappers, so you need not link cudart yourself.
+
+Every call is synchronous: the packet or picture is complete when it returns.
+An encoder or decoder object must not be used from two threads at once.
+Separate objects are independent.
+
+`nvprores_decode` returns `NVPRORES_ERR_SLICE_ERRORS` when the picture was
+produced but some slices were damaged. Both backends treat damaged slices the
+same way.
+
+## Command line
+
+```sh
+prorescli encode -i in.yuv -s 1920x1080 -pix yuv422p10 -profile hq -o out.mov
+prorescli encode -i in.v210 -s 1920x1080 -pix v210 -interlace tff -backend cuda -o out.mov
+prorescli decode -i frames.prores -pix yuv422p10 -o out.yuv
+prorescli probe  -i frames.prores
+```
+
+`.mov` output is a minimal QuickTime file with the right FourCC and field
+information. Any other extension gets raw concatenated frames.
+
+## FFmpeg
+
+```sh
+./ffmpeg/apply.sh /path/to/ffmpeg
+cd /path/to/ffmpeg
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig ./configure --enable-libnvprores ...
+make
+
+ffmpeg -i in.mov -c:v prores_cuda -profile:v hq out.mov
+ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
+```
+
+- `prores_cuda` uses FFmpeg's existing `AV_CODEC_ID_PRORES`, so mov and mxf
+  work unchanged.
+- It is registered after the native codecs, so FFmpeg picks it only when
+  asked for.
+- Encoder options match `prores_ks`: `profile`, `mbs_per_slice`,
+  `bits_per_mb`, `quant_mat`, `alpha_bits`, `vendor`, and `-q:v` for a fixed
+  quantiser. `-flags +ildct` enables interlacing, with field order taken from
+  each frame.
+- Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+
+`apply.sh` has been tested against FFmpeg master (December 2026). There,
+`prores_cuda` produced packets identical to `prores_ks` and pictures
+identical to `prores -cpuflags 0`, including interlaced 4444 with alpha.
+
+## Tests
+
+| Test | What it checks |
+| --- | --- |
+| `prores_tests` | API, parameter validation, round-trip quality for every profile, alpha, interlacing, format equivalence (the same picture via P210, V210 and 12-bit input gives the same stream), fixed-qscale headers, thread-count independence, damaged and truncated packets |
+| `prores_emu_tests verify --quick` | CUDA backend on the CPU emulator against the CPU backend: packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams |
+| `prores_gpu_tests verify` / `bench` | the same on a real GPU (exits 77 without one), and throughput |
+| `ffmpeg_parity` | 23 cases against FFmpeg: encode byte-identical to `prores_ks`, decode identical to `prores`, and FFmpeg decodes our `.mov` identically |
+| `ffmpeg_parity_cuda_emu` | the same through the emulated CUDA backend |
+
+`tests/ffmpeg_parity.sh` uses `$FFMPEG` (default: `ffmpeg` in `PATH`).
+
+- **FFmpeg 9.1 or later, or a git build:** every comparison is strict.
+- **Older releases:** these wrote different frame-header fields: version 0,
+  a `0x40` alpha nibble, and the luma matrix in place of Proxy's chroma
+  matrix. They also used other alpha rate control and other field heights
+  for odd interlaced frames. Against them the header comparison is lenient
+  and the affected cases are skipped. FFmpeg 6.1: 15 pass, 8 skipped.
+
+FFmpeg's reference decode runs with `-cpuflags 0`. FFmpeg's x86 SIMD ProRes
+IDCT is not bit-exact with its own C IDCT when int16 intermediates saturate,
+which happens on noisy 10-bit content. This library reproduces the C version.
+
+## Design notes
+
+- **One source of truth.** The integer arithmetic lives in host/device
+  headers that both backends compile, so the backends cannot drift apart:
+  - `src/pr_core.h`: FDCT, IDCT, VLC, alpha coding, rate estimators
+  - `src/pr_slice.h`: edge emulation, trellis, slice headers
+  - `src/pr_formats.h`: pixel packing
+
+  The FFmpeg behaviours that matter for bit-exactness are kept on purpose:
+  - unsigned wrap-around in jfdctint
+  - int16 truncation in dequantisation and IDCT
+  - the IDCT's DC-only row shortcut
+  - `prores_ks`'s double count of block 1's error in `estimate_dcs`
+  - its overquant fallback to q = 128
+- **Exact sizes before coding.** `prores_ks`'s size estimate, aligned to a
+  byte, is the exact size of the coded plane. The GPU therefore lays out the
+  whole frame (slice sizes, offsets, index tables) before entropy coding.
+  Every (slice, plane) is then coded straight into its final place in the
+  packet, with no compaction pass and no second write.
+- **Thread-independent kernels.** No kernel uses shared memory, barriers or
+  warp intrinsics. Each thread owns one output, so its arithmetic is exactly
+  the CPU's, and the emulator can run the kernels unchanged. This favours
+  correctness over peak speed.
+- **Known performance limits**, the obvious targets once profiled on
+  hardware:
+  - rate estimation runs a full slice per thread for each quantiser;
+  - layout is a single-thread prefix sum;
+  - entropy decode is one thread per slice plane;
+  - host-memory images go through pageable copies.
+
+## Licence
+
+LGPL-2.1-or-later (see `LICENSE` and `NOTICE`). The codec is a derivative of
+FFmpeg's LGPL code. This differs from nvVMX, which is MIT.
+
+Apple ProRes is a trademark of Apple Inc. This project is not affiliated with
+Apple.
