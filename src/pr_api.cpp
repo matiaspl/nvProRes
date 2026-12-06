@@ -351,6 +351,61 @@ int nvprores_encode_retrieve(NvProResEncoder* enc, int wait, NvProResPacket* out
     return e;
 }
 
+namespace {
+// A copied packet, for backends that do not hand over their own buffers.
+struct HeapPacket final : NvProResPacketBuffer {
+    std::vector<uint8_t> bytes;
+};
+} // namespace
+
+int nvprores_encode_retrieve_buffer(NvProResEncoder* enc, int wait, NvProResPacket* out,
+                                    NvProResPacketBuffer** buffer)
+{
+    if (!buffer) return NVPRORES_ERR_INVALID_PARAMETER;
+    *buffer = nullptr;
+    if (!enc || !out) return NVPRORES_ERR_INVALID_PARAMETER;
+    if (!enc->impl->supports_async() || !enc->impl->supports_packet_buffers()) {
+        int e = nvprores_encode_retrieve(enc, wait, out);
+        if (e) return e;
+        HeapPacket* p = new (std::nothrow) HeapPacket;
+        try {
+            if (p) p->bytes.assign(out->size + NVPRORES_PACKET_PADDING, 0);
+        } catch (const std::bad_alloc&) {
+            delete p;
+            p = nullptr;
+        }
+        if (!p) {
+            out->data = nullptr;
+            out->size = 0;
+            return NVPRORES_ERR_OUT_OF_MEMORY;   // the frame is consumed
+        }
+        std::memcpy(p->bytes.data(), out->data, out->size);
+        out->data = p->bytes.data();
+        *buffer = p;
+        return NVPRORES_OK;
+    }
+    out->data = nullptr;
+    out->size = 0;
+    out->opaque = nullptr;
+    if (enc->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
+    uint8_t* data = nullptr;
+    size_t bytes = 0;
+    int e = enc->impl->retrieve_buffer(wait != 0, &data, &bytes, buffer);
+    if (e == NVPRORES_ERR_AGAIN) return e;
+    if (!e) {
+        out->data = data;
+        out->size = bytes;
+    }
+    out->opaque = enc->opaque.front();
+    enc->opaque.pop_front();
+    return e;
+}
+
+void nvprores_packet_buffer_release(NvProResPacketBuffer* buffer)
+{
+    delete buffer;
+}
+
 int nvprores_encode_pending(const NvProResEncoder* enc)
 {
     return enc ? (int)enc->opaque.size() : 0;

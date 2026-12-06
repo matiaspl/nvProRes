@@ -571,10 +571,41 @@ void test_async()
         nvprores_encode_submit(enc, &src[0].img, nullptr);
         nvprores_encoder_destroy(enc);
     }
-    // wrong-size image: rejected without queueing
+    // packets whose memory the caller keeps, past the encoder's life
     p.queue_depth = 2;
     int e = 0;
     NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+    {
+        NvProResPacket pk;
+        NvProResPacketBuffer* buf = (NvProResPacketBuffer*)&pk;
+        CHECK(nvprores_encode_retrieve_buffer(enc, 1, &pk, &buf) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  !buf,
+              "retrieve_buffer empty");
+        std::vector<std::pair<NvProResPacketBuffer*, NvProResPacket>> held;
+        for (int i = 0; i < n; i++) {
+            CHECK(nvprores_encode_submit(enc, &src[i].img, (void*)(intptr_t)(i + 1)) == 0, "submit %d", i);
+            if (nvprores_encode_pending(enc) == 2 || i == n - 1) {
+                while (nvprores_encode_pending(enc)) {
+                    e = nvprores_encode_retrieve_buffer(enc, 1, &pk, &buf);
+                    CHECK(e == 0 && buf, "retrieve_buffer: %d", e);
+                    if (buf) held.push_back({ buf, pk });
+                }
+            }
+        }
+        nvprores_encoder_destroy(enc);
+        CHECK(held.size() == (size_t)n, "retrieve_buffer: %zu packets", held.size());
+        for (size_t i = 0; i < held.size(); i++) {
+            const NvProResPacket& q = held[i].second;
+            bool pad = true;
+            for (int k = 0; k < NVPRORES_PACKET_PADDING; k++) pad = pad && q.data[q.size + k] == 0;
+            CHECK(q.opaque == (void*)(intptr_t)(i + 1) && q.size == ref[i].size() &&
+                      std::memcmp(q.data, ref[i].data(), q.size) == 0 && pad,
+                  "retrieve_buffer frame %zu", i);
+            nvprores_packet_buffer_release(held[i].first);
+        }
+    }
+    // wrong-size image: rejected without queueing
+    enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
     Buf small(NVPRORES_FMT_YUV422P10, w / 2, h);
     CHECK(nvprores_encode_submit(enc, &small.img, nullptr) == NVPRORES_ERR_INVALID_PARAMETER &&
               nvprores_encode_pending(enc) == 0,

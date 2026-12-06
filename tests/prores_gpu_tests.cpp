@@ -260,12 +260,15 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
     if (!nsrc) return;
     const int frames = std::max(nsrc, 7);
     std::vector<DeviceImage> dev(nsrc);
+    // owned: nvprores_encode_retrieve_buffer, every buffer kept until the
+    // encoder is gone (more than the pool keeps), then checked and released
     struct Mode {
         int depth;
-        bool device, poll;
+        bool device, poll, owned;
     };
-    for (Mode m : { Mode{ 1, false, false }, Mode{ 2, false, true }, Mode{ 4, false, false },
-                    Mode{ 3, true, true } }) {
+    for (Mode m : { Mode{ 1, false, false, false }, Mode{ 2, false, true, false },
+                    Mode{ 4, false, false, false }, Mode{ 3, true, true, false },
+                    Mode{ 3, false, false, true }, Mode{ 2, true, true, true } }) {
         p.queue_depth = m.depth;
         int e = 0;
         NvProResEncoder* enc = nvprores_encoder_create(&p, c.format, &e);
@@ -284,6 +287,12 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
         }
         EXPECT(ok, "async: device alloc failed");
         int next = 0, got = 0, not_ready = 0, bad = 0;
+        struct Held {
+            NvProResPacketBuffer* buf;
+            NvProResPacket pk;
+            int frame;
+        };
+        std::vector<Held> held;
         while (ok && got < frames) {
             while (next < frames && nvprores_encode_pending(enc) < m.depth) {
                 e = nvprores_encode_submit(enc, &imgs[next % nsrc], (void*)(intptr_t)(next + 1));
@@ -301,7 +310,11 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
                 EXPECT(e == NVPRORES_ERR_INVALID_PARAMETER, "sync encode while queued: %d", e);
             }
             NvProResPacket pk;
-            e = nvprores_encode_retrieve(enc, m.poll ? 0 : 1, &pk);
+            NvProResPacketBuffer* buf = nullptr;
+            e = m.owned ? nvprores_encode_retrieve_buffer(enc, m.poll ? 0 : 1, &pk, &buf)
+                        : nvprores_encode_retrieve(enc, m.poll ? 0 : 1, &pk);
+            if (m.owned)
+                EXPECT(!buf == (e != 0), "retrieve_buffer: buffer %p with error %d", (void*)buf, e);
             if (e == NVPRORES_ERR_AGAIN) {
                 not_ready++;
                 continue;
@@ -310,13 +323,31 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
             EXPECT(e == 0, "async depth %d: retrieve %d: %d", m.depth, got, e);
             EXPECT(pk.opaque == (void*)(intptr_t)(got + 1), "async depth %d: frame %d out of order",
                    m.depth, got);
-            if (e || pk.size != r.size() || std::memcmp(pk.data, r.data(), r.size()) != 0) bad++;
+            if (buf) {
+                held.push_back({ buf, pk, got });
+            } else if (e || pk.size != r.size() || std::memcmp(pk.data, r.data(), r.size()) != 0) {
+                bad++;
+            }
             got++;
+        }
+        if (m.owned) {
+            // destroy first: the buffers must outlive the encoder
+            nvprores_encoder_destroy(enc);
+            enc = nullptr;
+            for (Held& h : held) {
+                const std::vector<uint8_t>& r = refs[h.frame % nsrc];
+                bool pad = true;
+                for (int i = 0; i < NVPRORES_PACKET_PADDING; i++) pad = pad && h.pk.data[h.pk.size + i] == 0;
+                if (h.pk.size != r.size() || std::memcmp(h.pk.data, r.data(), r.size()) != 0 || !pad)
+                    bad++;
+                nvprores_packet_buffer_release(h.buf);
+            }
         }
         EXPECT(bad == 0, "async depth %d%s: %d of %d packets differ", m.depth,
                m.device ? " device input" : "", bad, frames);
-        std::printf("  async depth %d%s%s: %d frames%s", m.depth, m.device ? " device" : "",
-                    m.poll ? " polled" : "", got, bad ? " FAIL" : " ok");
+        std::printf("  async depth %d%s%s%s: %d frames%s", m.depth, m.device ? " device" : "",
+                    m.poll ? " polled" : "", m.owned ? " owned buffers" : "", got,
+                    bad ? " FAIL" : " ok");
         if (m.poll) std::printf(" (%d polls not ready)", not_ready);
         std::printf("\n");
         nvprores_encoder_destroy(enc);
@@ -625,33 +656,36 @@ int bench(int w, int h, int frames, int fmt)
                 total += n;
             }
             double te = now() - t0;
-            // the same through submit/retrieve with frames in flight (CUDA)
-            double te_async = 0;
+            // the same through submit/retrieve with frames in flight (CUDA):
+            // packets copied out, or handed over (retrieve_buffer, released
+            // at once, as FFmpeg's null muxer does)
+            double te_async[2] = { 0, 0 };
             const int async_depth = 3;
-            if (backend == NVPRORES_BACKEND_CUDA) {
+            for (int owned = 0; owned < 2 && backend == NVPRORES_BACKEND_CUDA; owned++) {
                 NvProResEncodeParams pa = p;
                 pa.queue_depth = async_depth;
                 NvProResEncoder* ea = nvprores_encoder_create(&pa, fmt, &e);
-                if (ea) {
-                    NvProResPacket pk;
-                    nvprores_encode_submit(ea, &src[0], nullptr);   // warm up every slot
-                    for (int i = 1; i < async_depth; i++) nvprores_encode_submit(ea, &src[i % 4], nullptr);
-                    while (nvprores_encode_pending(ea)) nvprores_encode_retrieve(ea, 1, &pk);
-                    t0 = now();
-                    for (int f = 0; f < frames; f++) {
-                        if (nvprores_encode_pending(ea) == async_depth) {
-                            nvprores_encode_retrieve(ea, 1, &pk);
-                            std::memcpy(pkt, pk.data, pk.size);
-                        }
-                        nvprores_encode_submit(ea, &src[f % 4], nullptr);
-                    }
-                    while (nvprores_encode_pending(ea)) {
-                        nvprores_encode_retrieve(ea, 1, &pk);
+                if (!ea) continue;
+                NvProResPacket pk;
+                auto take = [&] {
+                    if (owned) {
+                        NvProResPacketBuffer* b = nullptr;
+                        if (nvprores_encode_retrieve_buffer(ea, 1, &pk, &b) == 0)
+                            nvprores_packet_buffer_release(b);
+                    } else if (nvprores_encode_retrieve(ea, 1, &pk) == 0) {
                         std::memcpy(pkt, pk.data, pk.size);
                     }
-                    te_async = now() - t0;
-                    nvprores_encoder_destroy(ea);
+                };
+                for (int i = 0; i < async_depth; i++) nvprores_encode_submit(ea, &src[i % 4], nullptr);
+                while (nvprores_encode_pending(ea)) take();   // warm up every slot
+                t0 = now();
+                for (int f = 0; f < frames; f++) {
+                    if (nvprores_encode_pending(ea) == async_depth) take();
+                    nvprores_encode_submit(ea, &src[f % 4], nullptr);
                 }
+                while (nvprores_encode_pending(ea)) take();
+                te_async[owned] = now() - t0;
+                nvprores_encoder_destroy(ea);
             }
             NvProResImage oi;
             nvprores_image_fill(&oi, fmt, w, h, out, NVPRORES_MEMORY_HOST);
@@ -662,10 +696,12 @@ int bench(int w, int h, int frames, int fmt)
             std::printf("  %-4s encode %7.1f fps (%.1f Mbit/frame)  decode %7.1f fps  (%s host memory)\n",
                         nvprores_backend_name(backend), frames / te, total * 8.0 / frames / 1e6,
                         frames / td, pinned ? "page-locked" : "pageable");
-            if (te_async > 0)
-                std::printf("  %-4s encode %7.1f fps with %d frames in flight (%s host memory)\n",
-                            nvprores_backend_name(backend), frames / te_async, async_depth,
-                            pinned ? "page-locked" : "pageable");
+            for (int owned = 0; owned < 2; owned++)
+                if (te_async[owned] > 0)
+                    std::printf("  %-4s encode %7.1f fps with %d frames in flight, packets %s (%s host "
+                                "memory)\n",
+                                nvprores_backend_name(backend), frames / te_async[owned], async_depth,
+                                owned ? "handed over" : "copied", pinned ? "page-locked" : "pageable");
         }
         nvprores_encoder_destroy(enc);
         nvprores_decoder_destroy(dec);

@@ -203,6 +203,12 @@ while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
   submit. An image must stay valid until its packet is retrieved.
 - `retrieve` with `wait = 0` returns `NVPRORES_ERR_AGAIN` while the oldest
   frame is not finished.
+- `nvprores_encode_retrieve_buffer` hands the packet's memory over instead,
+  so it need not be copied: it stays valid until
+  `nvprores_packet_buffer_release` (from any thread, also after the encoder
+  is destroyed) and ends in `NVPRORES_PACKET_PADDING` zero bytes. The CUDA
+  backend gives away the page-locked buffer the GPU wrote and reuses
+  released ones; the FFmpeg encoder wraps it in the `AVPacket`.
 - The CUDA backend overlaps the host copy of one frame with the GPU work of
   the others. Each frame in flight has its own set of GPU and page-locked
   buffers (made the first time it is needed), so memory grows with

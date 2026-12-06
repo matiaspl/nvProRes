@@ -38,6 +38,9 @@
 #include <nvprores.h>
 #include <string.h>
 
+_Static_assert(NVPRORES_PACKET_PADDING >= AV_INPUT_BUFFER_PADDING_SIZE,
+               "library packets carry FFmpeg's padding");
+
 typedef struct NvProResEncContext {
     const AVClass* class;
     int profile;
@@ -273,14 +276,23 @@ static int submit_frame(AVCodecContext* avctx)
 
 /* Oldest frame's packet. With wait = 0, AVERROR(EAGAIN) while it is not
  * finished. */
+static void release_packet(void* opaque, uint8_t* data)
+{
+    nvprores_packet_buffer_release(opaque);
+}
+
+/* The packet is the library's buffer (page-locked, written by the GPU),
+ * handed over rather than copied: a 2160p 4444 packet is tens of MB. */
 static int retrieve_packet(AVCodecContext* avctx, AVPacket* pkt, int wait)
 {
     NvProResEncContext* s = avctx->priv_data;
     AVFrame* frame = s->fifo[s->head].frame;
     NvProResPacket out;
+    NvProResPacketBuffer* buf;
+    uint8_t* data;
     int err, ret;
 
-    err = nvprores_encode_retrieve(s->enc[s->fifo[s->head].interlace], wait, &out);
+    err = nvprores_encode_retrieve_buffer(s->enc[s->fifo[s->head].interlace], wait, &out, &buf);
     if (err == NVPRORES_ERR_AGAIN) return AVERROR(EAGAIN);
     s->head = (s->head + 1) % s->depth;
     s->count--;
@@ -289,15 +301,20 @@ static int retrieve_packet(AVCodecContext* avctx, AVPacket* pkt, int wait)
         av_log(avctx, AV_LOG_ERROR, "nvprores: %s\n", nvprores_error_string(err));
         return map_error(err);
     }
-    if ((ret = ff_get_encode_buffer(avctx, pkt, out.size, 0)) < 0) {
+    /* writable, followed by NVPRORES_PACKET_PADDING zero bytes */
+    data = (uint8_t*)out.data;
+    pkt->buf = av_buffer_create(data, out.size + NVPRORES_PACKET_PADDING, release_packet, buf, 0);
+    if (!pkt->buf) {
+        nvprores_packet_buffer_release(buf);
         av_frame_unref(frame);
-        return ret;
+        return AVERROR(ENOMEM);
     }
-    memcpy(pkt->data, out.data, out.size);
+    pkt->data = data;
+    pkt->size = out.size;
     /* prores_ks takes the colour description from each frame */
-    pkt->data[22] = frame->color_primaries;
-    pkt->data[23] = frame->color_trc;
-    pkt->data[24] = frame->colorspace;
+    data[22] = frame->color_primaries;
+    data[23] = frame->color_trc;
+    data[24] = frame->colorspace;
     pkt->pts = pkt->dts = frame->pts;
     pkt->duration = frame->duration;
     pkt->flags |= AV_PKT_FLAG_KEY;
@@ -404,7 +421,8 @@ const FFCodec ff_prores_cuda_encoder = {
     CODEC_LONG_NAME("Apple ProRes (nvProRes, CUDA)"),
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_PRORES,
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY |
+    /* no AV_CODEC_CAP_DR1: packets are the library's own buffers */
+    .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY |
                       AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
     .p.priv_class   = &nvpr_encoder_class,
     .p.wrapper_name = "libnvprores",
