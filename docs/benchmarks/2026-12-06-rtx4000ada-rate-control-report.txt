@@ -1,0 +1,130 @@
+nvProRes GPU build/test/benchmark  2026-12-06 17:46 UTC
+host: localhost  cpu: AMD EPYC 9474F 48-Core Processor x 4 threads
+source: /root/nvprores_opt2 (not a git checkout: 6db145b plus the rate-control changes)
+gpu: NVIDIA RTX 4000 Ada Generation, 615.71.09, 20475 MiB, 8.9
+nvcc: /usr/local/cuda/bin/nvcc (13.1)  arch: sm_89
+
+== build nvProRes
+ok   built and installed into /root/nvprores_opt_bench/prefix
+
+== build FFmpeg 9.1 (with x86 SIMD) + prores_cuda
+ok   ffmpeg version n9.1
+
+== correctness
+ok   ctest: 100% tests passed, 0 tests failed out of 6
+ok   gpu_verify: verify: all cases identical
+ok   parity_cuda: parity: 25 passed, 0 failed, 0 skipped
+ok   wrapper: wrapper: 10 passed, 0 failed
+
+== speed: library API (encode from / decode to host memory)
+   bench 1920x1080 yuv422p10 HQ, 60 frames
+     cpu  encode    11.4 fps (7.7 Mbit/frame)  decode    90.2 fps  (pageable host memory)
+     cuda encode   249.8 fps (7.7 Mbit/frame)  decode   441.3 fps  (pageable host memory)
+     cuda encode   308.4 fps (7.7 Mbit/frame)  decode   543.2 fps  (page-locked host memory)
+   bench 3840x2160 yuv422p10 HQ, 60 frames
+     cpu  encode     2.9 fps (30.6 Mbit/frame)  decode    22.8 fps  (pageable host memory)
+     cuda encode    77.0 fps (30.6 Mbit/frame)  decode   176.2 fps  (pageable host memory)
+     cuda encode   157.1 fps (30.6 Mbit/frame)  decode   287.0 fps  (page-locked host memory)
+
+== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same frames)
+
+-- hq_1080: 1920x1080 yuv422p10le, 120 frames, -profile:v hq, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              1.0 fps  (115.79 s)
+     prores_cuda -backend cpu        0.9 fps  (136.78 s)
+     prores_cuda -backend cuda     128.8 fps  (0.93 s)
+     packets: identical (400683018 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)          83.2 fps  (1.44 s)
+     prores -cpuflags 0 (C)         69.2 fps  (1.74 s)
+     prores_cuda -backend cpu       48.1 fps  (2.49 s)
+     prores_cuda -backend cuda     242.9 fps  (0.49 s)
+
+-- proxy_1080: 1920x1080 yuv422p10le, 120 frames, -profile:v proxy, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              1.1 fps  (105.46 s)
+     prores_cuda -backend cpu        1.2 fps  (102.72 s)
+     prores_cuda -backend cuda     155.6 fps  (0.77 s)
+     packets: identical (134802122 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)         174.9 fps  (0.69 s)
+     prores -cpuflags 0 (C)        130.4 fps  (0.92 s)
+     prores_cuda -backend cpu       80.8 fps  (1.49 s)
+     prores_cuda -backend cuda     385.9 fps  (0.31 s)
+
+-- hq_2160: 3840x2160 yuv422p10le, 60 frames, -profile:v hq, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              0.3 fps  (230.80 s)
+     prores_cuda -backend cpu        0.2 fps  (272.90 s)
+     prores_cuda -backend cuda      58.4 fps  (1.03 s)
+     packets: identical (795428194 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)          20.1 fps  (2.99 s)
+     prores -cpuflags 0 (C)         16.8 fps  (3.58 s)
+     prores_cuda -backend cpu       12.0 fps  (4.98 s)
+     prores_cuda -backend cuda      73.8 fps  (0.81 s)
+
+-- 4444a_2160: 3840x2160 yuva444p10le, 30 frames, -profile:v 4444, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              2.4 fps  (12.48 s)
+     prores_cuda -backend cpu        1.7 fps  (17.16 s)
+     prores_cuda -backend cuda      11.7 fps  (2.56 s)
+     packets: identical (2011003451 bytes)
+   decode (packets -> yuva444p10le frames, null output)
+     prores (FFmpeg, SIMD)          10.0 fps  (2.99 s)
+     prores -cpuflags 0 (C)          8.8 fps  (3.42 s)
+     prores_cuda -backend cpu        6.1 fps  (4.96 s)
+     prores_cuda -backend cuda      18.1 fps  (1.66 s)
+   (rerun alone with GPU_BENCH_CASES=4444a_2160 GPU_BENCH_SKIP_CHECKS=1: in the
+   full run /dev/shm was full of profiling files and the reference streams
+   could not be written)
+
+-- hq_1080i: 1920x1080 yuv422p10le, 120 frames, -profile:v hq -flags +ildct, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              1.0 fps  (116.31 s)
+     prores_cuda -backend cpu        0.9 fps  (137.54 s)
+     prores_cuda -backend cuda     142.3 fps  (0.84 s)
+     packets: identical (403030497 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)          81.4 fps  (1.48 s)
+     prores -cpuflags 0 (C)         68.8 fps  (1.75 s)
+     prores_cuda -backend cpu       47.8 fps  (2.51 s)
+     prores_cuda -backend cuda     237.6 fps  (0.51 s)
+
+-- hq_1080_clean: 1920x1080 yuv422p10le, 120 frames, -profile:v hq, source: testsrc2
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)             15.7 fps  (7.62 s)
+     prores_cuda -backend cpu       23.0 fps  (5.22 s)
+     prores_cuda -backend cuda     153.3 fps  (0.78 s)
+     packets: identical (39816157 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)         449.4 fps  (0.27 s)
+     prores -cpuflags 0 (C)        303.0 fps  (0.40 s)
+     prores_cuda -backend cpu      140.2 fps  (0.86 s)
+     prores_cuda -backend cuda     412.4 fps  (0.29 s)
+
+-- hq_2160_clean: 3840x2160 yuv422p10le, 60 frames, -profile:v hq, source: testsrc2
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              4.1 fps  (14.71 s)
+     prores_cuda -backend cpu        6.0 fps  (10.02 s)
+     prores_cuda -backend cuda      55.5 fps  (1.08 s)
+     packets: identical (66275540 bytes)
+   decode (packets -> yuv422p10le frames, null output)
+     prores (FFmpeg, SIMD)         104.5 fps  (0.57 s)
+     prores -cpuflags 0 (C)         75.7 fps  (0.79 s)
+     prores_cuda -backend cpu       36.2 fps  (1.66 s)
+     prores_cuda -backend cuda     124.0 fps  (0.48 s)
+
+-- 4444a_2160_clean: 3840x2160 yuva444p10le, 30 frames, -profile:v 4444, source: testsrc2
+   encode (raw frames in RAM -> packets, null output)
+     prores_ks (FFmpeg)              3.7 fps  (8.10 s)
+     prores_cuda -backend cpu        5.1 fps  (5.84 s)
+     prores_cuda -backend cuda      18.9 fps  (1.59 s)
+     packets: identical (63794008 bytes)
+   decode (packets -> yuva444p10le frames, null output)
+     prores (FFmpeg, SIMD)          51.9 fps  (0.58 s)
+     prores -cpuflags 0 (C)         38.9 fps  (0.77 s)
+     prores_cuda -backend cpu       19.7 fps  (1.53 s)
+     prores_cuda -backend cuda      50.7 fps  (0.59 s)
+
+done. logs: /root/nvprores_opt_bench/logs

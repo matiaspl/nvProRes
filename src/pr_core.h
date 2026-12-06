@@ -38,6 +38,15 @@ enum {
 
 // ---------------------------------------------------------------- helpers
 
+// Full unrolling of short fixed loops (keeps small arrays in registers).
+#if defined(__CUDACC__) || defined(__CUDA__) || defined(__clang__)
+#define PR_UNROLL _Pragma("unroll")
+#elif defined(__GNUC__)
+#define PR_UNROLL _Pragma("GCC unroll 8")
+#else
+#define PR_UNROLL
+#endif
+
 PR_HD int pr_clz(uint32_t v)
 {
 #if defined(__CUDA_ARCH__)
@@ -108,40 +117,31 @@ struct QDiv {
     }
 };
 
-// Codebook tables (proresdata.c) as switches so they need no memory on device.
+// Codebook tables (proresdata.c), one byte per entry packed four to a
+// word, so they need no memory and no branches on the device (a switch
+// becomes a table in global memory there: a dependent load per lookup).
+PR_HD uint32_t pick_cb(int i, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
+{
+    const uint32_t w = i < 8 ? (i < 4 ? w0 : w1) : (i < 12 ? w2 : w3);
+    return (w >> ((i & 3) * 8)) & 0xff;
+}
+
+// 0: 0x04, 1-2: 0x28, 3-4: 0x4D, 5 and up: 0x70
 PR_HD uint32_t dc_codebook(int i)
 {
-    switch (i) {
-    case 0: return 0x04;
-    case 1: case 2: return 0x28;
-    case 3: case 4: return 0x4D;
-    default: return 0x70;
-    }
+    return pick_cb(i < 7 ? i : 7, 0x4D282804u, 0x7070704Du, 0, 0);
 }
 
+// 0-1: 0x06, 2-3: 0x05, 4: 0x04, 5-8: 0x29, 15: 0x4C, else 0x28
 PR_HD uint32_t run_to_cb(int i)
 {
-    switch (i) {
-    case 0: case 1: return 0x06;
-    case 2: case 3: return 0x05;
-    case 4: return 0x04;
-    case 5: case 6: case 7: case 8: return 0x29;
-    case 15: return 0x4C;
-    default: return 0x28;
-    }
+    return i > 15 ? 0x28u : pick_cb(i, 0x05050606u, 0x29292904u, 0x28282829u, 0x4C282828u);
 }
 
+// 0: 0x04, 1: 0x0A, 2: 0x05, 3: 0x06, 4: 0x04, 9: 0x4C, else 0x28
 PR_HD uint32_t lev_to_cb(int i)
 {
-    switch (i) {
-    case 0: return 0x04;
-    case 1: return 0x0A;
-    case 2: return 0x05;
-    case 3: return 0x06;
-    case 4: return 0x04;
-    case 9: return 0x4C;
-    default: return 0x28;
-    }
+    return i > 11 ? 0x28u : pick_cb(i, 0x06050A04u, 0x28282804u, 0x28284C28u, 0);
 }
 
 // ---------------------------------------------------------------- bit I/O
@@ -515,18 +515,59 @@ PR_HD int make_code(int x) { return (int)((uint32_t)x * 2u) ^ get_sign(x); }
 // Quantiser entry of position k at scale q, as prores_ks builds it.
 PR_HD int qm_at(const uint8_t* mat, int k, int q) { return (int16_t)(pr_ldg(mat + k) * q); }
 
-template <class W>
-PR_HD void encode_dcs(W& pb, const int16_t* blocks, int blocks_per_slice, int scale)
+// Coefficient layouts of one plane of a slice. at(b, k) is coefficient k
+// (raster order within the 8x8 block) of block b.
+// BlockMajor: 64 coefficients per block, block after block (FFmpeg's order,
+// the CPU backend).
+// load8(b0, k, m, v) fills v[t] = at(b0 + t, k) for t < m (m >= 1); the
+// coder reads 8 blocks at a time so the loads are issued together.
+struct BlockMajor {
+    const int16_t* p;
+    PR_HD int at(int b, int k) const { return pr_ldg(p + b * 64 + k); }
+    PR_HD void load8(int b0, int k, int m, int* v) const
+    {
+        PR_UNROLL
+        for (int t = 0; t < 8; t++) v[t] = t < m ? at(b0 + t, k) : 0;
+    }
+};
+// ScanMajor: coefficient k of every block of the slot together, n blocks
+// per slot (the CUDA backend). The coder walks coefficient k across all
+// blocks, so this layout reads memory in order.
+struct ScanMajor {
+    const int16_t* p;
+    int n;
+    PR_HD int at(int b, int k) const { return pr_ldg(p + k * n + b); }
+    PR_HD void load8(int b0, int k, int m, int* v) const
+    {
+        const int16_t* r = p + k * n + b0;
+#if defined(__CUDA_ARCH__)
+        if (m >= 8 && ((uintptr_t)r & 15) == 0) {
+            const uint4 w = __ldg((const uint4*)r);
+            const uint32_t ws[4] = { w.x, w.y, w.z, w.w };
+            PR_UNROLL
+            for (int t = 0; t < 4; t++) {
+                v[2 * t] = (int16_t)(ws[t] & 0xffff);
+                v[2 * t + 1] = (int16_t)(ws[t] >> 16);
+            }
+            return;
+        }
+#endif
+        PR_UNROLL
+        for (int t = 0; t < 8; t++) v[t] = t < m ? pr_ldg(r + t) : 0;
+    }
+};
+
+template <class W, class C>
+PR_HD void encode_dcs(W& pb, const C& c, int blocks_per_slice, int scale)
 {
     QDiv qd;
     qd.init(scale);
     int codebook = 5;
-    int prev_dc = qd.quot(pr_ldg(blocks) - 0x4000);
+    int prev_dc = qd.quot(c.at(0, 0) - 0x4000);
     encode_vlc(pb, FIRST_DC_CB, make_code(prev_dc));
     int sign = 0;
-    blocks += 64;
-    for (int i = 1; i < blocks_per_slice; i++, blocks += 64) {
-        int dc = qd.quot(pr_ldg(blocks) - 0x4000);
+    for (int i = 1; i < blocks_per_slice; i++) {
+        int dc = qd.quot(c.at(i, 0) - 0x4000);
         int delta = dc - prev_dc;
         int new_sign = get_sign(delta);
         delta = (delta ^ sign) - sign;
@@ -538,18 +579,17 @@ PR_HD void encode_dcs(W& pb, const int16_t* blocks, int blocks_per_slice, int sc
     }
 }
 
-template <class W>
-PR_HD void encode_acs(W& pb, const int16_t* blocks, int blocks_per_slice, const uint8_t* scan,
+template <class W, class C>
+PR_HD void encode_acs(W& pb, const C& c, int blocks_per_slice, const uint8_t* scan,
                       const uint8_t* mat, int q)
 {
     int prev_run = 4, prev_level = 2, run = 0;
-    int max_coeffs = blocks_per_slice << 6;
     for (int i = 1; i < 64; i++) {
         int k = pr_ldg(scan + i);
         QDiv qd;
         qd.init(qm_at(mat, k, q));
-        for (int idx = k; idx < max_coeffs; idx += 64) {
-            int level = qd.quot(pr_ldg(blocks + idx));
+        for (int b = 0; b < blocks_per_slice; b++) {
+            int level = qd.quot(c.at(b, k));
             if (level) {
                 int abs_level = pr_abs(level);
                 encode_vlc(pb, run_to_cb(prev_run), run);
@@ -566,28 +606,35 @@ PR_HD void encode_acs(W& pb, const int16_t* blocks, int blocks_per_slice, const 
 }
 
 // One DCT plane of a slice: DC then AC, byte aligned at the end.
+template <class W, class C>
+PR_HD void encode_plane(W& pb, const C& c, int blocks_per_slice, const uint8_t* scan,
+                        const uint8_t* mat, int q)
+{
+    encode_dcs(pb, c, blocks_per_slice, qm_at(mat, 0, q));
+    encode_acs(pb, c, blocks_per_slice, scan, mat, q);
+    pb.flush();
+}
+
 template <class W>
 PR_HD void encode_plane(W& pb, const int16_t* blocks, int blocks_per_slice, const uint8_t* scan,
                         const uint8_t* mat, int q)
 {
-    encode_dcs(pb, blocks, blocks_per_slice, qm_at(mat, 0, q));
-    encode_acs(pb, blocks, blocks_per_slice, scan, mat, q);
-    pb.flush();
+    encode_plane(pb, BlockMajor{ blocks }, blocks_per_slice, scan, mat, q);
 }
 
 // estimate_dcs, including prores_ks's double count of block 1's error.
-PR_HD int estimate_dcs(int* error, const int16_t* blocks, int blocks_per_slice, int scale)
+template <class C>
+PR_HD int estimate_dcs(int* error, const C& c, int blocks_per_slice, int scale)
 {
     QDiv qd;
     qd.init(scale);
     int codebook = 5;
-    int prev_dc = qd.quot(pr_ldg(blocks) - 0x4000);
+    int prev_dc = qd.quot(c.at(0, 0) - 0x4000);
     int bits = estimate_vlc(FIRST_DC_CB, make_code(prev_dc));
     int sign = 0;
-    blocks += 64;
-    *error += qd.abs_rem(pr_ldg(blocks) - 0x4000);
-    for (int i = 1; i < blocks_per_slice; i++, blocks += 64) {
-        const int v = pr_ldg(blocks) - 0x4000;
+    *error += qd.abs_rem(c.at(1, 0) - 0x4000);
+    for (int i = 1; i < blocks_per_slice; i++) {
+        const int v = c.at(i, 0) - 0x4000;
         int dc = qd.quot(v);
         *error += qd.abs_rem(v);
         int delta = dc - prev_dc;
@@ -602,28 +649,36 @@ PR_HD int estimate_dcs(int* error, const int16_t* blocks, int blocks_per_slice, 
     return bits;
 }
 
-PR_HD int estimate_acs(int* error, const int16_t* blocks, int blocks_per_slice, const uint8_t* scan,
+template <class C>
+PR_HD int estimate_acs(int* error, const C& c, int blocks_per_slice, const uint8_t* scan,
                        const uint8_t* mat, int q)
 {
     int prev_run = 4, prev_level = 2, run = 0, bits = 0;
-    int max_coeffs = blocks_per_slice << 6;
     for (int i = 1; i < 64; i++) {
         int k = pr_ldg(scan + i);
         QDiv qd;
         qd.init(qm_at(mat, k, q));
-        for (int idx = k; idx < max_coeffs; idx += 64) {
-            const int v = pr_ldg(blocks + idx);
-            int level = qd.quot(v);
-            *error += qd.abs_rem(v);
-            if (level) {
-                int abs_level = pr_abs(level);
-                bits += estimate_vlc(run_to_cb(prev_run), run);
-                bits += estimate_vlc(lev_to_cb(prev_level), abs_level - 1) + 1;
-                prev_run = pr_min(run, 15);
-                prev_level = pr_min(abs_level, 9);
-                run = 0;
-            } else {
-                run++;
+        for (int b0 = 0; b0 < blocks_per_slice; b0 += 8) {
+            int v[8];
+            const int m = blocks_per_slice - b0;
+            c.load8(b0, k, m, v);
+            PR_UNROLL
+            for (int t = 0; t < 8; t++) {
+                if (t >= m) break;
+                // level = v / d truncated, |v| % d the error (prores_ks
+                // takes the remainder of the absolute value)
+                const uint32_t ax = (uint32_t)pr_abs(v[t]);
+                const uint32_t uq = qd.uquot(ax);
+                *error += (int)(ax - uq * qd.d);
+                if (uq) {
+                    bits += estimate_vlc(run_to_cb(prev_run), run);
+                    bits += estimate_vlc(lev_to_cb(prev_level), (int)uq - 1) + 1;
+                    prev_run = pr_min(run, 15);
+                    prev_level = pr_min((int)uq, 9);
+                    run = 0;
+                } else {
+                    run++;
+                }
             }
         }
     }
@@ -631,12 +686,63 @@ PR_HD int estimate_acs(int* error, const int16_t* blocks, int blocks_per_slice, 
 }
 
 // Bits of one plane at quantiser q, aligned to bytes (also its exact size).
+template <class C>
+PR_HD int estimate_plane(int* error, const C& c, int blocks_per_slice, const uint8_t* scan,
+                         const uint8_t* mat, int q)
+{
+    int bits = estimate_dcs(error, c, blocks_per_slice, qm_at(mat, 0, q));
+    bits += estimate_acs(error, c, blocks_per_slice, scan, mat, q);
+    return (bits + 7) & ~7;
+}
+
 PR_HD int estimate_plane(int* error, const int16_t* blocks, int blocks_per_slice,
                          const uint8_t* scan, const uint8_t* mat, int q)
 {
-    int bits = estimate_dcs(error, blocks, blocks_per_slice, qm_at(mat, 0, q));
-    bits += estimate_acs(error, blocks, blocks_per_slice, scan, mat, q);
-    return (bits + 7) & ~7;
+    return estimate_plane(error, BlockMajor{ blocks }, blocks_per_slice, scan, mat, q);
+}
+
+// A lower bound on estimate_plane(.., q), much cheaper to compute: the
+// exact DC bits plus 3 bits per nonzero AC coefficient (each costs at
+// least one bit of run code, one of level code and a sign bit). Level k
+// is nonzero exactly when |coefficient| >= its quantiser, so no division.
+// When the bound exceeds a budget, the estimate does too.
+//
+// bound_plane_upto(.., q) bounds estimate_plane(.., q') for every q' <= q at
+// once: a nonzero level at q is nonzero at every smaller q, and every DC
+// codeword takes at least one bit.
+template <class C>
+PR_HD int count_nonzero_ac(const C& c, int blocks_per_slice, const uint8_t* scan,
+                           const uint8_t* mat, int q)
+{
+    int nonzero = 0;
+    for (int i = 1; i < 64; i++) {
+        const int k = pr_ldg(scan + i);
+        const int d = qm_at(mat, k, q);
+        for (int b0 = 0; b0 < blocks_per_slice; b0 += 8) {
+            int v[8];
+            const int m = blocks_per_slice - b0;
+            c.load8(b0, k, m, v);
+            PR_UNROLL
+            for (int t = 0; t < 8; t++) nonzero += t < m && pr_abs(v[t]) >= d;
+        }
+    }
+    return nonzero;
+}
+
+template <class C>
+PR_HD int bound_plane_upto(const C& c, int blocks_per_slice, const uint8_t* scan,
+                           const uint8_t* mat, int q)
+{
+    return (blocks_per_slice + 3 * count_nonzero_ac(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
+}
+
+template <class C>
+PR_HD int bound_plane(const C& c, int blocks_per_slice, const uint8_t* scan, const uint8_t* mat,
+                      int q)
+{
+    int dummy = 0;
+    const int bits = estimate_dcs(&dummy, c, blocks_per_slice, qm_at(mat, 0, q));
+    return (bits + 3 * count_nonzero_ac(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
 }
 
 // ---------------------------------------------------------------- alpha

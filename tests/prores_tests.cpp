@@ -443,9 +443,77 @@ void test_qdiv()
     CHECK(bad == 0, "qdiv signed: %lld mismatches", bad);
 }
 
+// The coder's two coefficient layouts (BlockMajor on the CPU, ScanMajor on
+// the GPU) must give the same estimates and bitstreams, the overquant lower
+// bounds must never exceed the estimate, and the packed codebook lookups
+// must match proresdata.c.
+void test_coder_paths()
+{
+    using namespace nvpr;
+    static const uint8_t scan[64] = {
+         0,  1,  8,  9,  2,  3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27,
+         4,  5, 12, 20, 13,  6,  7, 14, 21, 28, 29, 22, 15, 23, 30, 31,
+        32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44,
+        51, 58, 59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63 };
+    static const uint8_t run_ref[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29,
+                                         0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
+    static const uint8_t lev_ref[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
+    static const uint8_t dc_ref[7] = { 0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70 };
+    int bad = 0;
+    for (int i = 0; i < 16; i++) bad += run_to_cb(i) != run_ref[i];
+    for (int i = 0; i < 10; i++) bad += lev_to_cb(i) != lev_ref[i];
+    for (int i = 0; i < 7; i++) bad += dc_codebook(i) != dc_ref[i];
+    CHECK(bad == 0, "codebook tables: %d mismatches", bad);
+
+    uint8_t mat[64];
+    for (int k = 0; k < 64; k++) mat[k] = (uint8_t)(4 + (k * 7) % 60);
+    uint32_t seed = 12345;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    int layout_bad = 0, bound_bad = 0, upto_bad = 0, cases = 0;
+    for (int bps : { 2, 4, 6, 8, 12, 16, 32 }) {
+        const int n = bps <= 8 ? 8 : (bps <= 16 ? 16 : 32);   // slot size, as on the GPU
+        for (int amp : { 0, 3, 40, 600, 9000, 32767 }) {
+            std::vector<int16_t> bm((size_t)bps * 64), sm((size_t)n * 64, 0);
+            for (int b = 0; b < bps; b++)
+                for (int k = 0; k < 64; k++) {
+                    int v = amp ? (int)(rnd() % (2u * amp + 1)) - amp : 0;
+                    if (k == 0) v = 0x4000 + (int)(rnd() % 8192) - 4096;   // DC around mid grey
+                    if (rnd() % 4 == 0 && k) v = 0;                         // runs of zeros
+                    bm[(size_t)b * 64 + k] = sm[(size_t)k * n + b] = (int16_t)v;
+                }
+            const BlockMajor cb{ bm.data() };
+            const ScanMajor cs{ sm.data(), n };
+            int est[129];
+            for (int q = 1; q <= 128; q++) {
+                int e1 = 0, e2 = 0;
+                est[q] = estimate_plane(&e1, cb, bps, scan, mat, q);
+                layout_bad += estimate_plane(&e2, cs, bps, scan, mat, q) != est[q] || e1 != e2;
+                uint8_t o1[16384], o2[16384];
+                BitWriter w1, w2;
+                w1.init(o1, sizeof(o1));
+                w2.init(o2, sizeof(o2));
+                encode_plane(w1, cb, bps, scan, mat, q);
+                encode_plane(w2, cs, bps, scan, mat, q);
+                layout_bad += w1.pos != w2.pos || std::memcmp(o1, o2, w1.pos) != 0 ||
+                              (int)w1.pos * 8 != est[q];
+                bound_bad += bound_plane(cs, bps, scan, mat, q) > est[q];
+                cases++;
+            }
+            for (int q = 1; q <= 128; q++) {
+                const int ub = bound_plane_upto(cs, bps, scan, mat, q);
+                for (int q2 = 1; q2 <= q; q2++) upto_bad += ub > est[q2];
+            }
+        }
+    }
+    CHECK(layout_bad == 0, "block-major vs scan-major coder: %d of %d differ", layout_bad, cases);
+    CHECK(bound_bad == 0, "bound_plane over the estimate: %d of %d", bound_bad, cases);
+    CHECK(upto_bad == 0, "bound_plane_upto over an estimate: %d", upto_bad);
+}
+
 int main()
 {
     test_qdiv();
+    test_coder_paths();
     test_basics();
     test_params();
     test_roundtrip();

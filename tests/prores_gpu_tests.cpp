@@ -46,10 +46,19 @@ uint32_t lcg(uint32_t& s)
     return s >> 8;
 }
 
+// Full-range white noise over the right half (cases with white_noise): no
+// quantiser fits the rate budget there, so the overquant search runs to its
+// end (q = 128).
+bool g_white_noise = false;
+
 // 16-bit test pattern: gradients, a moving hard-edged box, fine checker and
 // noise whose strength varies across the frame (exercises every quantiser).
 void sample(int x, int y, int frame, int w, int h, uint32_t& seed, int out[4])
 {
+    if (g_white_noise && 2 * x >= w) {
+        for (int c = 0; c < 4; c++) out[c] = (int)(lcg(seed) & 0xffff);
+        return;
+    }
     int noise_amp = (x * 4 / (w > 0 ? w : 1)) * 2600;
     int n = noise_amp ? (int)(lcg(seed) % (unsigned)(noise_amp + 1)) - noise_amp / 2 : 0;
     int bx = (frame * 13) % (w > 32 ? w - 16 : 1), by = (frame * 7) % (h > 32 ? h - 16 : 1);
@@ -173,6 +182,7 @@ struct Case {
     int bits_per_mb;
     int quant_matrix;
     bool quick;
+    bool white_noise;
 };
 
 // Device copies of a host image, for the device-memory entry points.
@@ -280,7 +290,9 @@ void run_case(const Case& c, int frames)
     void* dpkt = nullptr;
     const size_t max_pkt = nvprores_encoder_max_frame_size(gpu);
     for (int f = 0; f < frames; f++) {
+        g_white_noise = c.white_noise;
         Image im = make_image(c.format, c.w, c.h, f);
+        g_white_noise = false;
         std::vector<uint8_t> a = encode_one(cpu, im.img, &e1);
         std::vector<uint8_t> b = encode_one(gpu, im.img, &e2);
         EXPECT(e1 == 0 && e2 == 0, "frame %d encode cpu=%d cuda=%d", f, e1, e2);
@@ -458,6 +470,8 @@ int verify(bool quick)
         { "4444_noalpha",256,  144,  NVPRORES_FMT_YUVA444P10,  4, 0,  0, 0, 0, 0,   -2, true },
         { "hq_qmat_def", 320,  180,  NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   6,  true },
         { "uhd_hq",      3840, 2160, NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   -2, false },
+        { "noise_hq",    640,  360,  NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   -2, true, true },
+        { "noise_a_mbs1",256,  144,  NVPRORES_FMT_YUVA444P10,  4, 16, 1, 1, 0, 400, -2, true, true },
     };
     for (const Case& c : cases) {
         if (quick && !c.quick) continue;

@@ -421,7 +421,10 @@ public:
         std::memcpy(tables + gpu::TAB_CHROMA, cfg_.chroma_mat, 64);
 
         bool ok = tables_.ensure(sizeof(tables)) && slices_.ensure(ns * sizeof(SliceGeom)) &&
-                  est_.ensure(ns * sizeof(SliceEst), true) && alpha_est_.ensure(ns * sizeof(int)) &&
+                  est_.ensure(ns * sizeof(SliceEst), true) &&
+                  qest_.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
+                  work_.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
+                  work_count_.ensure(2 * sizeof(int)) && qall_.ensure(ns * sizeof(int)) && alpha_est_.ensure(ns * sizeof(int)) &&
                   nodes_.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) * TRELLIS_WIDTH *
                                 sizeof(TrellisNode)) &&
                   slot_.ensure(ns * sizeof(int)) && quant_.ensure(ns * sizeof(int)) &&
@@ -458,6 +461,14 @@ public:
         P.planes.cw = cw;
         for (int p = 0; p < 3; p++) P.coeff[p] = coeff_[p].as<int16_t>();
         P.est = est_.as<SliceEst>();
+        P.qest = qest_.as<int>();
+        P.work = work_.as<int>();
+        P.work_count = work_count_.as<int>();
+        P.qall = qall_.as<int>();
+        // 4 blocks of 128 threads per SM and plane: full occupancy.
+        int sms = 0;
+        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_));
+        P.work_blocks = 4 * (sms > 0 ? sms : 1);
         P.alpha_est = alpha_est_.as<int>();
         P.nodes = nodes_.as<TrellisNode>();
         P.slot = slot_.as<int>();
@@ -554,7 +565,7 @@ private:
     int device_;
     Stream stream_;
     gpu::EncParams params_;
-    DevBuf tables_, slices_, est_, alpha_est_, nodes_, slot_, quant_, size_, row_size_, row_start_,
+    DevBuf tables_, slices_, est_, qest_, work_, work_count_, qall_, alpha_est_, nodes_, slot_, quant_, size_, row_size_, row_start_,
         header_, result_, packet_;
     DevBuf coeff_[3], planes_[4];
     PinnedBuf res_host_, host_packet_;

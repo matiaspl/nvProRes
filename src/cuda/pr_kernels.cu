@@ -8,11 +8,20 @@
  * Encoder pipeline (one frame):
  *   k_unpack        caller image -> 10-bit planes           thread / sample unit
  *   k_fdct          10-bit integer FDCT, all planes         thread / 8x8 block
+ *                   (coefficients stored scan-major, see ScanMajor)
  *   k_alpha_est     alpha rate estimate + exact size        thread / slice
- *   k_est_q         plane sizes and error per quantiser     thread / (slice, q)
- *   k_overquant     prores_ks overquant search              thread / slice
- *   k_force_sizes   (fixed qscale instead of the three above)
- *   k_trellis       per-row quantiser trellis               thread / MB row
+ *   k_est_planes    plane bits and error, min..max quant    thread / (slice, plane, q)
+ *   k_est_q         sums per quantiser, overquant start     thread / slice
+ *   overquant search, two passes over q = max_quant+1 .. 128:
+ *     k_oq_bound_all  one lower bound for the whole pass    thread / slice
+ *     k_oq_bound      lower bound per q; the q that may     thread / (slice, q)
+ *                     fit go to a work list
+ *     k_est_work      estimates of the work list            thread / (item, plane), grid-stride
+ *     k_overquant     first q that fits, as prores_ks       thread / slice
+ *   k_force_sizes   (fixed qscale instead of the estimation above)
+ *   k_trellis_start / k_trellis_step / k_trellis_finish
+ *                   per-row quantiser trellis, one launch   thread / (MB row, q)
+ *                   per slice column
  *   k_slice_sizes   slice sizes                             thread / slice
  *   k_row_sizes     sum of slice sizes per MB row           thread / MB row
  *   k_layout        row offsets, frame/picture headers      1 thread
@@ -45,6 +54,8 @@ namespace gpu {
 namespace {
 
 constexpr int kThreads = 128;
+// Quantisers per overquant pass (<= QEST_SLOTS).
+constexpr int kOverquantPass = OVERQUANT_PASS;
 
 // Grids are at most (2^31 - 1) x 65535 blocks; every count here is far
 // below that, so indices are 32-bit (64-bit division is a long software
@@ -137,13 +148,17 @@ __global__ void k_fdct(EncParams P)
         }
     }
     fdct_block(blk);
-    int16_t* out = P.coeff[p] + ((size_t)si * mb + b) * 64;
-    for (int r = 0; r < 8; r++) store16(out + 8 * r, pack8(blk + 8 * r));
+    // Scan-major slot (see ScanMajor): coefficient k of block b at k * mb + b.
+    // Adjacent threads hold adjacent blocks, so each store is coalesced.
+    int16_t* out = P.coeff[p] + (size_t)si * mb * 64 + b;
+    for (int k = 0; k < 64; k++) out[k * mb] = blk[k];
 }
 
-__device__ __forceinline__ const int16_t* slice_coeff(const EncParams& P, int p, int si)
+// The coefficients of plane p of slice si, in a slot of max_blocks blocks.
+__device__ __forceinline__ ScanMajor slice_coeff(const EncParams& P, int p, int si)
 {
-    return P.coeff[p] + (size_t)si * P.g.max_blocks[p] * 64;
+    const int n = P.g.max_blocks[p];
+    return ScanMajor{ P.coeff[p] + (size_t)si * n * 64, n };
 }
 
 __device__ __forceinline__ const uint8_t* plane_mat(const EncParams& P, int p)
@@ -169,40 +184,152 @@ __global__ void k_alpha_est(EncParams P)
     P.est[si].alpha_bytes = alpha_exact_bytes(af, s.mbs * 256);
 }
 
-__global__ void k_est_q(EncParams P)
+// Rate estimation. Each estimate of one plane of one slice at one
+// quantiser is a serial walk over the slice's coefficients, so the GPU gets
+// its parallelism from (slice, plane, quantiser). Plane estimates go to
+// P.qest and per-slice kernels add up the three planes. Sums are integer
+// adds, so the result is the CPU's whatever the order.
+//
+// Scratch layout: P.qest[((si * 3 + p) * QEST_SLOTS + j) * 2 + {0: bits, 1: error}]
+// for quantiser q0 + j of the current range.
+enum { QEST_TOO_MANY = 1 << 28 };
+
+__device__ __forceinline__ int* qest_slot(const EncParams& P, int si, int p, int j)
 {
-    const EncGeom& g = P.g;
-    const unsigned nq = (unsigned)(g.max_quant - g.min_quant + 1);
-    const unsigned i = thread_index();
-    // Threads of one slice stay adjacent so they share coefficient loads.
-    const int si = (int)(i / nq), q = g.min_quant + (int)(i - (unsigned)si * nq);
-    if (si >= g.total_slices) return;
-    const SliceGeom s = P.slices[si];
-    SliceEst& e = P.est[si];
-    const uint8_t* scan = P.tables + TAB_SCAN;
-    int bits = g.alpha_bits ? P.alpha_est[si] : 0, error = 0;
-    for (int p = 0; p < 3; p++) {
-        int b = estimate_plane(&error, slice_coeff(P, p, si), s.mbs * g.bpm[p], scan,
-                               plane_mat(P, p), q);
-        e.bytes[q][p] = (uint16_t)(b >> 3);
-        bits += b;
-    }
-    if (bits > 65000 * 8) error = SCORE_LIMIT;
-    e.bits[q] = bits;
-    e.score[q] = error;
+    return P.qest + (((size_t)si * 3 + p) * QEST_SLOTS + j) * 2;
 }
 
-__global__ void k_overquant(EncParams P)
+__device__ __forceinline__ void est_plane_into(const EncParams& P, int si, int p, int q0, int j)
+{
+    const SliceGeom s = P.slices[si];
+    int error = 0;
+    const int bits = estimate_plane(&error, slice_coeff(P, p, si), s.mbs * P.g.bpm[p],
+                                    P.tables + TAB_SCAN, plane_mat(P, p), q0 + j);
+    int* out = qest_slot(P, si, p, j);
+    out[0] = bits;
+    out[1] = error;
+}
+
+// Every (slice, plane) at quantisers q0 .. q0 + n - 1. Lanes of one
+// (slice, plane) stay adjacent so they share coefficient loads.
+// grid.y = plane.
+__global__ void k_est_planes(EncParams P, int q0, int n)
+{
+    const unsigned i = thread_index();
+    const int si = (int)(i / (unsigned)n), j = (int)(i - (unsigned)si * (unsigned)n);
+    if (si >= P.g.total_slices) return;
+    est_plane_into(P, si, (int)blockIdx.y, q0, j);
+}
+
+// Overquant pass over quantisers q0 .. q0 + n - 1, step 1: thread per
+// (slice, q) of the slices still searching. A q below 127 whose lower bound
+// (bound_plane) is over the slice budget cannot be the first to fit, so its
+// bits are recorded as "too many" without an estimate. The other quantisers
+// go to work list `list` for k_est_work; q = 127 and 128 always do, since a
+// slice where nothing fits takes their values. Dense work lists keep every
+// lane of a warp busy with a real estimate.
+__global__ void k_oq_bound(EncParams P, int q0, int n, int list)
+{
+    const EncGeom& g = P.g;
+    const unsigned i = thread_index();
+    const int si = (int)(i / (unsigned)n), j = (int)(i - (unsigned)si * (unsigned)n);
+    if (si >= g.total_slices) return;
+    if (P.est[si].overquant >= 0) return;
+    const int q = q0 + j;
+    if (q < 127) {
+        const SliceGeom s = P.slices[si];
+        const int budget = g.bits_per_mb * s.mbs;
+        int bound = P.qall[si] ? budget + 1 : (g.alpha_bits ? P.alpha_est[si] : 0);
+        for (int p = 0; p < 3 && bound <= budget; p++)
+            bound += bound_plane(slice_coeff(P, p, si), s.mbs * g.bpm[p], P.tables + TAB_SCAN,
+                                 plane_mat(P, p), q);
+        if (bound > budget) {
+            for (int p = 0; p < 3; p++) {
+                int* out = qest_slot(P, si, p, j);
+                out[0] = QEST_TOO_MANY;
+                out[1] = 0;
+            }
+            return;
+        }
+    }
+    const int k = atomicAdd(&P.work_count[list], 1);
+    P.work[k] = si * QEST_SLOTS + j;
+}
+
+// Step 0, thread per slice: when even the bound for all quantisers of the
+// pass below 127 at once (bound_plane_upto at the highest of them) is over
+// the budget, none of them can fit. Marks the slice for k_oq_bound in
+// P.qall[si].
+__global__ void k_oq_bound_all(EncParams P, int q0, int n)
 {
     const EncGeom& g = P.g;
     const int si = (int)thread_index();
     if (si >= g.total_slices) return;
+    if (P.est[si].overquant >= 0) return;
+    const int qtop = pr_min(q0 + n - 1, 126);
+    int all_over = 0;
+    if (qtop >= q0) {
+        const SliceGeom s = P.slices[si];
+        const int budget = g.bits_per_mb * s.mbs;
+        int bound = g.alpha_bits ? P.alpha_est[si] : 0;
+        for (int p = 0; p < 3 && bound <= budget; p++)
+            bound += bound_plane_upto(slice_coeff(P, p, si), s.mbs * g.bpm[p], P.tables + TAB_SCAN,
+                                      plane_mat(P, p), qtop);
+        all_over = bound > budget;
+    }
+    P.qall[si] = all_over;
+}
+
+// Step 2: the plane estimates of the work list, grid-stride. grid.y = plane.
+__global__ void k_est_work(EncParams P, int q0, int list)
+{
+    const int count = *(volatile int*)&P.work_count[list];
+    const int p = (int)blockIdx.y;
+    for (int t = (int)thread_index(); t < count; t += (int)(gridDim.x * blockDim.x)) {
+        const int w = P.work[t];
+        est_plane_into(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
+    }
+}
+
+// Sum of the three planes at slot j, plus the alpha estimate.
+__device__ __forceinline__ int qest_sum(const EncParams& P, int si, int j, int alpha, int* error,
+                                        int* pb)
+{
+    const int* q = P.qest + (size_t)si * 3 * QEST_SLOTS * 2 + j * 2;
+    int bits = alpha;
+    *error = 0;
+    for (int p = 0; p < 3; p++, q += QEST_SLOTS * 2) {
+        pb[p] = q[0];
+        bits += q[0];
+        *error += q[1];
+    }
+    return bits;
+}
+
+// After k_est_planes over min_quant .. max_quant: the trellis inputs for
+// those quantisers, and the start of prores_ks's overquant search. Also
+// clears the overquant work-list counters.
+// overquant = -1 marks a slice still searching; bits/score[mq + 1] then
+// hold the last quantiser tried (none yet: 0).
+__global__ void k_est_q(EncParams P)
+{
+    const EncGeom& g = P.g;
+    const int si = (int)thread_index();
+    if (si >= g.total_slices) return;
+    if (si == 0) P.work_count[0] = P.work_count[1] = 0;
     const SliceGeom s = P.slices[si];
     SliceEst& e = P.est[si];
-    const uint8_t* scan = P.tables + TAB_SCAN;
+    const int alpha = g.alpha_bits ? P.alpha_est[si] : 0;
     const int mq = g.max_quant;
-    const int alpha_est = g.alpha_bits ? P.alpha_est[si] : 0;
     if (!g.alpha_bits) e.alpha_bytes = 0;
+    for (int q = g.min_quant; q <= mq; q++) {
+        int error, pb[3];
+        int bits = qest_sum(P, si, q - g.min_quant, alpha, &error, pb);
+        for (int p = 0; p < 3; p++) e.bytes[q][p] = (uint16_t)(pb[p] >> 3);
+        if (bits > 65000 * 8) error = SCORE_LIMIT;
+        e.bits[q] = bits;
+        e.score[q] = error;
+    }
     if (e.bits[mq] <= g.bits_per_mb * s.mbs) {
         e.bits[mq + 1] = e.bits[mq];
         e.score[mq + 1] = e.score[mq] + 1;
@@ -210,28 +337,44 @@ __global__ void k_overquant(EncParams P)
         e.overquant = mq;
         return;
     }
-    int q, bits = 0, error = 0;
-    int pb[3] = { 0, 0, 0 };
-    for (q = mq + 1; q < 128; q++) {
-        bits = alpha_est;
-        error = 0;
-        for (int p = 0; p < 3; p++) {
-            pb[p] = estimate_plane(&error, slice_coeff(P, p, si), s.mbs * g.bpm[p], scan,
-                                   plane_mat(P, p), q);
-            bits += pb[p];
+    e.bits[mq + 1] = 0;
+    e.score[mq + 1] = 0;
+    e.overquant = -1;
+}
+
+// Step 3 of an overquant pass over quantisers q0 .. q0 + n - 1, once each
+// is estimated or ruled out. prores_ks walks q = max_quant + 1 .. 127 and
+// stops at the first q whose estimate fits; if none does it ends with q =
+// 128, the bits and error of q = 127 and the plane sizes of q = 128. The
+// passes reproduce that walk in order, and later passes skip the slices
+// already settled.
+__global__ void k_overquant(EncParams P, int q0, int n)
+{
+    const EncGeom& g = P.g;
+    const int si = (int)thread_index();
+    if (si >= g.total_slices) return;
+    SliceEst& e = P.est[si];
+    if (e.overquant >= 0) return;
+    const int mq = g.max_quant;
+    const int budget = g.bits_per_mb * P.slices[si].mbs;
+    const int alpha = g.alpha_bits ? P.alpha_est[si] : 0;
+    int prev_bits = e.bits[mq + 1], prev_error = e.score[mq + 1];
+    for (int j = 0; j < n; j++) {
+        const int q = q0 + j;
+        int error, pb[3];
+        const int bits = qest_sum(P, si, j, alpha, &error, pb);
+        if (q == 128 || bits <= budget) {
+            e.bits[mq + 1] = q == 128 ? prev_bits : bits;
+            e.score[mq + 1] = q == 128 ? prev_error : error;
+            for (int p = 0; p < 3; p++) e.bytes[mq + 1][p] = (uint16_t)(pb[p] >> 3);
+            e.overquant = q;
+            return;
         }
-        if (bits <= g.bits_per_mb * s.mbs) break;
+        prev_bits = bits;
+        prev_error = error;
     }
-    e.bits[mq + 1] = bits;
-    e.score[mq + 1] = error;
-    e.overquant = q;
-    if (q == 128) {
-        int dummy = 0;
-        for (int p = 0; p < 3; p++)
-            pb[p] = estimate_plane(&dummy, slice_coeff(P, p, si), s.mbs * g.bpm[p], scan,
-                                   plane_mat(P, p), 128);
-    }
-    for (int p = 0; p < 3; p++) e.bytes[mq + 1][p] = (uint16_t)(pb[p] >> 3);
+    e.bits[mq + 1] = prev_bits;
+    e.score[mq + 1] = prev_error;
 }
 
 __global__ void k_force_sizes(EncParams P)
@@ -258,14 +401,40 @@ __global__ void k_force_sizes(EncParams P)
     P.quant[si] = g.force_quant;
 }
 
-__global__ void k_trellis(EncParams P)
+// The trellis, one column of slices at a time: k_trellis_start (thread per
+// row), k_trellis_step for every slice column (thread per row and
+// quantiser node), k_trellis_finish (thread per row).
+__device__ __forceinline__ TrellisNode* row_nodes(const EncParams& P, int r)
+{
+    return P.nodes + (size_t)r * (P.g.slices_width + 1) * TRELLIS_WIDTH;
+}
+
+__global__ void k_trellis_start(EncParams P)
+{
+    const int r = (int)thread_index();
+    if (r >= layout_rows(P.g)) return;
+    trellis_start(P.g, row_nodes(P, r));
+}
+
+__global__ void k_trellis_step(EncParams P, int mb)
+{
+    const EncGeom& g = P.g;
+    const unsigned nq = (unsigned)(g.max_quant + 2 - g.min_quant);
+    const unsigned i = thread_index();
+    const int r = (int)(i / nq), q = g.min_quant + (int)(i - (unsigned)r * nq);
+    if (r >= layout_rows(g)) return;
+    const int si = r * g.slices_width + mb;
+    const SliceGeom s = P.slices[si];
+    trellis_node(g, P.est[si], row_nodes(P, r), mb, s.mb_x + s.mbs, q);
+}
+
+__global__ void k_trellis_finish(EncParams P)
 {
     const EncGeom& g = P.g;
     const int r = (int)thread_index();
     if (r >= layout_rows(g)) return;
-    size_t first = (size_t)r * g.slices_width;
-    trellis_row(g, P.est + first, P.nodes + (size_t)r * (g.slices_width + 1) * TRELLIS_WIDTH,
-                P.slot + first, P.quant + first);
+    const size_t first = (size_t)r * g.slices_width;
+    trellis_finish(g, row_nodes(P, r), P.slot + first, P.quant + first);
 }
 
 __device__ __forceinline__ int slice_plane_bytes(const EncParams& P, int si, int p)
@@ -542,15 +711,39 @@ void launch_force_sizes(const EncParams& p, cudaStream_t stream)
 
 void launch_estimate(const EncParams& p, cudaStream_t stream)
 {
-    if (p.g.alpha_bits) PR_LAUNCH(k_alpha_est, pr_grid(p.g.total_slices), stream, p);
-    long long nq = p.g.max_quant - p.g.min_quant + 1;
-    PR_LAUNCH(k_est_q, pr_grid((long long)p.g.total_slices * nq), stream, p);
-    PR_LAUNCH(k_overquant, pr_grid(p.g.total_slices), stream, p);
+    const EncGeom& g = p.g;
+    if (g.alpha_bits) PR_LAUNCH(k_alpha_est, pr_grid(g.total_slices), stream, p);
+    const int nq = g.max_quant - g.min_quant + 1;
+    PR_LAUNCH(k_est_planes, pr_grid((long long)g.total_slices * nq, 3), stream, p, g.min_quant, nq);
+    PR_LAUNCH(k_est_q, pr_grid(g.total_slices), stream, p);
+    // Overquant search up to q = 128 in two passes: the first quantisers
+    // above max_quant, where ordinary content settles, then all the rest at
+    // once. Each pass costs about one serial slice estimate of latency, so
+    // few passes are better; the first one keeps work small for slices that
+    // fit early.
+    const int first = g.max_quant + 1;
+    const int n1 = pr_min(kOverquantPass, 129 - first);
+    const int passes[2][2] = { { first, n1 }, { first + n1, 129 - first - n1 } };
+    for (int k = 0; k < 2; k++) {
+        const int q0 = passes[k][0], n = passes[k][1];
+        if (n <= 0) continue;
+        const long long items = (long long)g.total_slices * n;
+        PR_LAUNCH(k_oq_bound_all, pr_grid(g.total_slices), stream, p, q0, n);
+        PR_LAUNCH(k_oq_bound, pr_grid(items), stream, p, q0, n, k);
+        // Enough blocks to fill the device; each thread loops over the list.
+        const long long blocks = pr_min(p.work_blocks, (int)((items + kThreads - 1) / kThreads));
+        PR_LAUNCH(k_est_work, dim3((unsigned)blocks, 3), stream, p, q0, k);
+        PR_LAUNCH(k_overquant, pr_grid(g.total_slices), stream, p, q0, n);
+    }
 }
 
 void launch_trellis(const EncParams& p, cudaStream_t stream)
 {
-    PR_LAUNCH(k_trellis, pr_grid(layout_rows(p.g)), stream, p);
+    const int rows = layout_rows(p.g), nq = p.g.max_quant + 2 - p.g.min_quant;
+    PR_LAUNCH(k_trellis_start, pr_grid(rows), stream, p);
+    for (int mb = 0; mb < p.g.slices_width; mb++)
+        PR_LAUNCH(k_trellis_step, pr_grid((long long)rows * nq), stream, p, mb);
+    PR_LAUNCH(k_trellis_finish, pr_grid(rows), stream, p);
 }
 
 void launch_slice_sizes(const EncParams& p, cudaStream_t stream)
