@@ -60,13 +60,15 @@ for every test:
 | Host or CUDA device memory for images and packets | done (packets in device memory for encode only) |
 | FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
 | CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
+| Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames) | written, not yet run on a GPU |
 
 ### What has been verified, and how
 
-On real hardware (2026-12-06, RTX 4000 Ada, sm_89, CUDA 13.1 via clang 22):
-`ctest` 6 of 6, `prores_gpu_tests verify` identical to the CPU backend in
-every case, FFmpeg parity through the CUDA backend 25 of 25, and
-`ffmpeg/test_wrapper.sh` 10 of 10 on both backends. Details and speed are in
+On real hardware (2026-12-06, RTX 4000 Ada, sm_89, CUDA 13.1 via clang 22,
+before frames in flight and before the emulator was removed): `ctest` 6 of
+6, `prores_gpu_tests verify` identical to the CPU backend in every case,
+FFmpeg parity through the CUDA backend 25 of 25, and `ffmpeg/test_wrapper.sh`
+10 of 10 on both backends. Details and speed are in
 [Performance](#performance).
 
 CUDA code is verified on a GPU only: run `tools/gpu_bench.sh` on the GPU
@@ -172,7 +174,39 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   memory still works, but costs an extra CPU copy through internal
   page-locked staging.
 
-Every call is synchronous: the packet or picture is complete when it returns.
+`nvprores_encode` and `nvprores_decode` are synchronous: the packet or
+picture is complete when they return. To keep several frames in flight, set
+`queue_depth` (1-8) and use the encoder's submit/retrieve calls:
+
+```c
+p.queue_depth = 3;
+NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &err);
+for (each frame) {
+    if (nvprores_encode_pending(enc) == 3) {              /* queue full */
+        NvProResPacket pk;
+        err = nvprores_encode_retrieve(enc, 1, &pk);      /* oldest frame, blocking */
+        write(pk.data, pk.size);                          /* valid until the next call */
+    }
+    err = nvprores_encode_submit(enc, &img, frame_ctx);   /* returns before the GPU is done */
+}
+while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
+```
+
+- Packets come back in submission order; `pk.opaque` is the value given to
+  submit. An image must stay valid until its packet is retrieved.
+- `retrieve` with `wait = 0` returns `NVPRORES_ERR_AGAIN` while the oldest
+  frame is not finished.
+- The CUDA backend overlaps the host copy of one frame with the GPU work of
+  the others. Each frame in flight has its own set of GPU and page-locked
+  buffers (made the first time it is needed), so memory grows with
+  `queue_depth`. The CPU backend encodes during submit.
+- Copies out of pageable host images run on `threads` CPU threads (0 = up
+  to 8).
+- For device images produced on another CUDA stream,
+  `nvprores_encoder_set_input_stream` makes the encoder wait for that
+  stream on the GPU. `nvprores_device_of_pointer` tells which device owns a
+  pointer.
+
 An encoder or decoder object must not be used from two threads at once.
 Separate objects are independent.
 
@@ -213,6 +247,16 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
 - Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+- The encoder keeps `-frames_in_flight` frames (default 3) in the library at
+  once, so its packets come out that many frames late (`AV_CODEC_CAP_DELAY`).
+- With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
+  frames, for example from `hwupload_cuda` or NVDEC, and encodes them where
+  they are. They must be in the primary CUDA context:
+
+  ```sh
+  ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
+         -i in.mov -vf format=yuv422p10le,hwupload_cuda -c:v prores_cuda out.mov
+  ```
 - The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
   yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the
   same way for both encoders. The C API takes 12-bit, P210/P216, V210 and
@@ -225,7 +269,9 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
-On FFmpeg 9.1, `test_wrapper.sh` passes all 10 cases on both backends:
+On FFmpeg 9.1, `test_wrapper.sh` passed all 10 original cases on both
+backends (the cases for frames in flight, a field-order switch and CUDA
+frames are new and have not run yet):
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix

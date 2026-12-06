@@ -6,7 +6,9 @@ written from reading the code before any GPU was available. This revision
 RTX 4000 Ada turned up
 ([first run](benchmarks/2026-12-06-rtx4000ada.md),
 [rate control](benchmarks/2026-12-06-rtx4000ada-rate-control.md)).
-Item numbers are the original's.
+Item numbers are the original's. Updated again for items 18-20 (branch
+`cuda-async-encode`, not yet run on a GPU) and the removal of the CUDA
+emulator.
 
 The ground rule is unchanged: packets stay byte-identical to FFmpeg 9.1's
 `prores_ks` and decoded samples identical to its C decoder. That rules out
@@ -42,7 +44,7 @@ now matter more for end-to-end speed.
 - [x] Profile under Nsight Systems / Compute on a real GPU
       (`tools/gpu_bench.sh`, PR #3; profile in PR #4).
 
-## Quick wins, emulator-testable (PR #1, `fdf4815`)
+## Quick wins (PR #1, `fdf4815`)
 
 1. [x] **No 64-bit division in index math.** 32-bit indices, 2-D grids;
    `k_fdct` runs all three planes in one launch.
@@ -67,7 +69,7 @@ now matter more for end-to-end speed.
    slice plane (ballot/popc for runs, shuffle for the previous nonzero,
    warp scan for bit offsets). Now the top kernel item: it targets both
    `k_encode` (~1.5 ms) and the plane estimate (~0.35 ms per pass).
-   Needs the emulator decision below.
+   Verified on the GPU only (see below).
 9. [~] **Parallel overquant search.** Done without warps (PR #4): one thread
    per (slice, plane, quantiser) in two passes, a division-free lower bound
    that rules quantisers out, and a dense work list. Gives the same result
@@ -87,13 +89,12 @@ now matter more for end-to-end speed.
     The two-pass overquant search re-reads coefficients less than the plan
     assumed.
 
-**Emulator decision (blocks 8, 11-13):** `tests/cuda_emu` runs kernels one
-thread at a time and has no `__syncthreads`, shared memory or warp
-intrinsics. Options: extend it to run a block in lockstep phases (or one
-fiber per thread), or verify those kernels only on a GPU. Since a GPU host
-now exists and `gpu_bench.sh` runs `prores_gpu_tests verify` there, GPU-only
-verification is more acceptable than when the plan was written, but the
-emulator is what lets changes be tested without one.
+**Emulator: removed.** `tests/cuda_emu` ran kernels one thread at a time and
+had no `__syncthreads`, shared memory or warp intrinsics, so it could not
+check items 8 and 11-13. With a GPU test host available it was removed;
+CUDA code is verified by `tools/gpu_bench.sh` (`prores_gpu_tests verify`,
+also with graphs off and with a tiny packet buffer, CUDA parity and the
+wrapper test).
 
 ## Host-side pipeline
 
@@ -102,21 +103,35 @@ emulator is what lets changes be tested without one.
 16. [x] **One synchronisation per frame**: device-side size, copy kernel;
     regrow-and-recode only when the packet buffer is too small.
 17. [x] **CUDA graphs** for the fixed part of each frame.
-18. [ ] **Several frames in flight**: async submit/retrieve API, 2-4 frames
-    on separate streams, and the FFmpeg wrapper on top. Now the largest
-    end-to-end gain, since FFmpeg encode at 1080p is host-bound.
+18. [~] **Several frames in flight**, encoder: written, not yet measured.
+    `nvprores_encode_submit` / `_retrieve` / `_pending` and
+    `queue_depth` (1-8). The CUDA encoder has one slot per frame in flight
+    (stream, graph, scratch, planes, packet and staging buffers; tables
+    shared); slots are made on first use. Regrow-and-recode moved into
+    retrieve. The FFmpeg encoder uses `receive_packet` with
+    `-frames_in_flight` (default 3) and copies each packet once instead of
+    twice. Decoder: not started (its planes persist between frames for
+    damaged slices, and its host-side layout is per decoder, so slots need
+    their own design).
 
 ## New items from the GPU runs
 
 Host and FFmpeg wrapper:
 
-19. [ ] **FFmpeg wrapper memory.** Frames arrive in pageable memory. Register
-    FFmpeg's buffers (`cudaHostRegister` on a pool, a custom `get_buffer2`
-    in the decoder) and accept `AV_PIX_FMT_CUDA` frames for zero-copy with
-    hwupload / NVDEC pipelines.
-20. [ ] **Multi-threaded staging copies.** The CPU copy into page-locked
-    staging sets the pace for pageable 2160p (77 fps vs 157 page-locked;
-    100 fps in another run).
+19. [~] **FFmpeg wrapper memory.** The encoder takes `AV_PIX_FMT_CUDA` frames
+    (hwupload_cuda, NVDEC) from device memory; they must be in the primary
+    context, and the encoder waits on their stream on the GPU
+    (`nvprores_encoder_set_input_stream`). Not done, on purpose:
+    `cudaHostRegister` on the encoder's input frames. Upstream pools own
+    those buffers and free them without telling the encoder, so it cannot
+    unregister them in time; item 20 covers pageable input instead. Still
+    open: a custom `get_buffer2` in the decoder (with the decoder round).
+20. [~] **Multi-threaded staging copies.** Written, not yet measured: each
+    band of the copy into page-locked staging is split across a thread pool
+    (`threads`, 0 = up to 8), still overlapping the DMA of the previous
+    band. Encoder only; the decoder's download copy is still one thread.
+    Baseline: pageable 2160p 77 fps vs 157 page-locked (100 fps in another
+    run).
 21. [ ] **Decode on clean sources** is level with FFmpeg's SIMD decoder and
     looks transfer-bound; profile it, then apply 18-20 to decode.
 22. [ ] **4444 + alpha at 2160p**: profile once 18-20 are in; alpha coding
@@ -133,16 +148,15 @@ Benchmarking and tooling:
     clashes with glibc 2.43 `rsqrt`). The clang path works and the README
     shows it; still open: CI that builds both paths.
 27. [ ] Benchmark a second GPU class before tuning launch shapes to sm_89.
-28. [ ] Fix the stale comment in `CMakeLists.txt` that says the emulator
-    has `__syncthreads`/warp semantics; it has neither.
+28. [x] Stale emulator comment in `CMakeLists.txt`: gone with the emulator.
 29. [ ] Native Windows build (raised in the original session): MSVC lacks
     `__builtin_clz`, `__builtin_popcount` and `__attribute__((visibility))`,
     and the parity scripts are bash. WSL2 works without changes.
 
 ## Suggested order
 
-1. Item 18 with 19-20: the largest end-to-end gain, no emulator decision
-   needed.
-2. Decide the emulator question, then item 8 (with 13) on the encoder.
+1. Item 18 with 19-20 on the encoder: written; run `gpu_bench.sh` and
+   record the numbers.
+2. Item 8 (with 13) on the encoder, verified on the GPU.
 3. Profile the decoder, then 11-12 and 21.
 4. Tooling items 23-25 in between; they are small.
