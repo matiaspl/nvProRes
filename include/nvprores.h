@@ -188,6 +188,15 @@ NVPRORES_API void nvprores_device_free(void* ptr);
 /* to_device = 1: host -> device, 0: device -> host. */
 NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, int to_device);
 
+/* Page-locked host memory. Host images and packets in page-locked memory
+ * (from here, cudaHostAlloc or cudaHostRegister) are transferred by DMA
+ * directly; other host memory goes through internal page-locked staging,
+ * which costs a CPU copy. Pass such buffers with NVPRORES_MEMORY_HOST. Returns
+ * NVPRORES_ERR_NO_DEVICE in builds without CUDA or without a device; callers
+ * then fall back to ordinary memory. Free with nvprores_host_free. */
+NVPRORES_API int nvprores_host_alloc(int device, size_t bytes, void** ptr);
+NVPRORES_API void nvprores_host_free(void* ptr);
+
 /* ---------------------------------------------------------------- encoder */
 
 NVPRORES_API void nvprores_encode_params_default(NvProResEncodeParams* p);

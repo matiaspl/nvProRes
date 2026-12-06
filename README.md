@@ -62,14 +62,20 @@ for every test:
 No GPU was available when this was written. The CUDA backend has been checked
 in three ways:
 
-1. It compiles with nvcc 13.5 and with clang 18 for sm_75, sm_86 and sm_89.
-   On sm_86 no kernel spills: FDCT and IDCT blocks stay entirely in registers.
+1. The first version compiled with nvcc 13.5 and with clang 18 for sm_75,
+   sm_86 and sm_89, with no register spills on sm_86. Since the performance
+   changes (vector block I/O, parallel layout, pinned staging, CUDA graphs),
+   the kernels have only been compiled for sm_86 by clang 18 against
+   stand-in CUDA headers. The host backend has not been compiled against a
+   real toolkit yet.
 2. The kernels run on the CPU through `tests/cuda_emu`, a small emulation of
    the CUDA runtime. They are the same `.cu` file, compiled as C++, launched
-   grid by grid.
+   grid by grid. Streams are asynchronous as on hardware: queued work runs
+   only when the host synchronises, so a missing wait shows up as wrong
+   output. Page-locked memory, events and graph capture are emulated too.
 3. Under the emulator, `prores_emu_tests verify` passes 17 cases (Proxy to
    4444 XQ, alpha, interlacing, all input formats, 1x1 to 3840x2160, damaged
-   streams, device-memory paths) with packets and samples identical to the
+   streams, device-memory and page-locked-memory paths) with packets and samples identical to the
    CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 25
    of 25 cases against FFmpeg 9.1, and so does the FFmpeg wrapper's test
    (`ffmpeg/test_wrapper.sh`) with `-backend cuda`.
@@ -150,6 +156,12 @@ err = nvprores_decode(dec, pkt, size, &out_img);
 - `nvprores_encode_to_device` writes the packet into device memory.
 - `nvprores_device_alloc`, `nvprores_device_copy` and `nvprores_device_free`
   are convenience wrappers, so you need not link cudart yourself.
+- `nvprores_host_alloc` / `nvprores_host_free` give page-locked host memory.
+  Pass host images and packets in such memory with `NVPRORES_MEMORY_HOST`
+  and the CUDA backend transfers them by DMA directly. Memory from
+  `cudaHostAlloc` or `cudaHostRegister` works the same way. Ordinary host
+  memory still works, but costs an extra CPU copy through internal
+  page-locked staging.
 
 Every call is synchronous: the packet or picture is complete when it returns.
 An encoder or decoder object must not be used from two threads at once.
@@ -272,12 +284,26 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   vector loads and stores, and plane rows are padded to 128 bytes on the
   GPU so that is the common case. The decoder clears coefficients with
   `cudaMemsetAsync` instead of per-thread loops.
+- **One host wait per frame.** The encoder learns the frame size on the
+  device, and a copy kernel moves exactly that many bytes to the caller's
+  buffer (device memory or mapped page-locked host memory). There is no
+  round trip between layout and entropy coding. A second wait happens only
+  when the device packet buffer is too small: it grows, and the frame is
+  coded again. Host transfers of ordinary (pageable) memory go through
+  page-locked staging in bands, so the CPU copy of one band overlaps the
+  DMA of the next.
+- **CUDA graphs.** The fixed part of each frame is recorded once as a CUDA
+  graph and replayed. For the encoder that is FDCT through entropy coding;
+  for the decoder it is clearing, tables, entropy decoding, IDCT, alpha and
+  packing into the staging image. A change of parameters or buffers
+  records it again. Set `NVPRORES_CUDA_GRAPHS=0` to launch kernels directly.
 - **Known performance limits**, the obvious targets once profiled on
   hardware:
   - rate estimation runs a full slice per thread for each quantiser;
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane;
-  - host-memory images go through pageable copies.
+  - one frame at a time: each call waits for its frame, so the transfers
+    and kernels of consecutive frames do not overlap.
 
 ## Licence
 
