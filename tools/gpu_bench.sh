@@ -20,6 +20,13 @@
 # Needs: an NVIDIA driver, git, cmake >= 3.18, g++, make, nasm, pkg-config,
 # python3. On Debian/Ubuntu, missing packages are installed with apt-get.
 #
+# GPU_BENCH_CMAKE_ARGS adds CMake options, e.g. "-DNVPRORES_CUDA_CLANG=ON
+# -DNVPRORES_CUDA_PATH=/usr/local/cuda" where nvcc rejects the host gcc/glibc
+# (Fedora 44: gcc 16 and glibc 2.43 against CUDA 13.1).
+#
+# GPU_BENCH_CASES="hq_1080 hq_1080_clean ..." runs only those FFmpeg cases;
+# GPU_BENCH_SKIP_CHECKS=1 skips the correctness stage.
+#
 # GPU_BENCH_DRY=1 runs everything without a GPU (the CUDA rows then fail);
 # it exists to test this script.
 set -u
@@ -94,7 +101,8 @@ say ""
 say "== build nvProRes"
 build=$work/build
 run cmake-configure cmake -S "$here" -B "$build" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CUDA_COMPILER="$nvcc" -DNVPRORES_CUDA_ARCH="$cap" -DCMAKE_INSTALL_PREFIX="$work/prefix" ||
+    -DCMAKE_CUDA_COMPILER="$nvcc" -DNVPRORES_CUDA_ARCH="$cap" -DCMAKE_INSTALL_PREFIX="$work/prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+    ${GPU_BENCH_CMAKE_ARGS:-} ||
     die "cmake configure failed, see $logs/cmake-configure.log"
 grep -q "CUDA backend via" "$logs/cmake-configure.log" || die "CMake did not enable the CUDA backend"
 run cmake-build cmake --build "$build" -j "$jobs" || die "build failed, see $logs/cmake-build.log"
@@ -124,7 +132,7 @@ run ffmpeg-apply "$here/ffmpeg/apply.sh" "$ff_src" || die "apply.sh failed"
         --enable-protocol='file,pipe' \
         --enable-filter='scale,format,null,testsrc2,noise,nullsink,copy,setfield,setparams,crop,pad' \
         --enable-indev=lavfi --enable-swscale --enable-ffmpeg --disable-ffplay --disable-ffprobe \
-        --extra-ldflags="-Wl,-rpath,$work/prefix/lib -Wl,-rpath,$cudalib"
+        --extra-ldflags="-Wl,-rpath,$work/prefix/lib -Wl,-rpath,$cudalib -Wl,-rpath,$cudalib/../lib64"
 ) > "$logs/ffmpeg-configure.log" 2>&1 || die "FFmpeg configure failed, see $logs/ffmpeg-configure.log"
 run ffmpeg-build make -C "$ff_src" -j "$jobs" || die "FFmpeg build failed, see $logs/ffmpeg-build.log"
 ff=$ff_src/ffmpeg
@@ -140,10 +148,12 @@ check() {   # check NAME cmd...
     run "$name" "$@" && status="ok  "
     say "$status $name: $(grep -E 'tests passed|tests failed|verify:|parity:|wrapper:|no CUDA device' "$logs/$name.log" | tail -1)"
 }
+if [ -n "${GPU_BENCH_SKIP_CHECKS:-}" ]; then say "skipped (GPU_BENCH_SKIP_CHECKS)"; else
 check ctest env FFMPEG="$ff" ctest --test-dir "$build" --output-on-failure
 check gpu_verify "$build/prores_gpu_tests" verify
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
+fi
 
 # ------------------------------------------------------------- 5. speed
 say ""
@@ -170,13 +180,14 @@ timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  rtime"
 pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-12; }
 
 bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
+    case " ${GPU_BENCH_CASES:-all} " in *" all "*|*" $1 "*) ;; *) return ;; esac
     local name=$1 size=$2 pix=$3 frames=$4 opts=$5 vf=${6:-}
     local src=$shm/$name.yuv
-    $ff -v error -y -f lavfi -i "testsrc2=s=$size:r=25,format=$pix,noise=alls=8:allf=t" \
+    $ff -v error -y -f lavfi -i "testsrc2=s=$size:r=25,format=$pix${noise:+,$noise}" \
         -frames:v "$frames" -f rawvideo "$src" || { say "   $name: source failed"; return; }
     local in="-f rawvideo -pix_fmt $pix -s $size -i $src${vf:+ -vf $vf}"
     say ""
-    say "-- $name: $size $pix, $frames frames, $opts"
+    say "-- $name: $size $pix, $frames frames, $opts, source: testsrc2${noise:+ + $noise}"
     say "   encode (raw frames in RAM -> packets, null output)"
     say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
@@ -202,11 +213,20 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
 
 say ""
 say "== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same frames)"
+# Noisy sources (fresh noise on every pixel of every frame) are a worst case
+# for rate control: most slices miss the budget at the profile's top
+# quantiser and fall into the overquant search, which re-estimates the slice
+# at every quantiser up to 128. The *_clean cases show ordinary content.
+noise=noise=alls=8:allf=t
 bench_ff hq_1080     1920x1080 yuv422p10le 120 "-profile:v hq"
 bench_ff proxy_1080  1920x1080 yuv422p10le 120 "-profile:v proxy"
 bench_ff hq_2160     3840x2160 yuv422p10le 60  "-profile:v hq"
 bench_ff 4444a_2160  3840x2160 yuva444p10le 30 "-profile:v 4444"
 bench_ff hq_1080i    1920x1080 yuv422p10le 120 "-profile:v hq -flags +ildct" setfield=tff
+noise=
+bench_ff hq_1080_clean    1920x1080 yuv422p10le 120 "-profile:v hq"
+bench_ff hq_2160_clean    3840x2160 yuv422p10le 60  "-profile:v hq"
+bench_ff 4444a_2160_clean 3840x2160 yuva444p10le 30 "-profile:v 4444"
 
 say ""
 say "done. logs: $logs"
