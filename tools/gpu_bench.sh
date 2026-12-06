@@ -131,7 +131,7 @@ else
 fi
 (
     cd "$ff_src" &&
-    PKG_CONFIG_PATH=$work/prefix/lib/pkgconfig ./configure --prefix="$work/ffprefix" \
+    PKG_CONFIG_PATH=$work/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH} ./configure --prefix="$work/ffprefix" \
         --disable-everything --disable-doc --disable-network --disable-autodetect \
         --enable-libnvprores $ff_cuda \
         --enable-encoder='prores_ks,prores_cuda,rawvideo,wrapped_avframe' \
