@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+/*
+ * nvProRes -- CUDA accelerated Apple ProRes encoder and decoder.
+ *
+ * The encoder reproduces FFmpeg's prores_ks bitstream byte for byte (same
+ * forward DCT, quantisers, trellis rate control and entropy coder); the
+ * decoder reproduces FFmpeg's prores decoder sample for sample. Both run on
+ * the CPU (reference) or fully on a CUDA device, and every backend produces
+ * identical output.
+ *
+ * Copyright (c) 2026 nvProRes contributors.
+ * Algorithms derived from FFmpeg (proresenc_kostya.c, proresdec.c,
+ * jfdctint_template.c, simple_idct_template.c); see NOTICE.
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 2.1 of the License, or (at
+ * your option) any later version.
+ */
+#ifndef NVPRORES_H
+#define NVPRORES_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#define NVPRORES_API
+#else
+#define NVPRORES_API __attribute__((visibility("default")))
+#endif
+
+#define NVPRORES_VERSION_MAJOR 0
+#define NVPRORES_VERSION_MINOR 1
+#define NVPRORES_VERSION_PATCH 0
+
+/* ------------------------------------------------------------------ enums */
+
+/* Error codes. Every function returning int returns one of these. */
+enum {
+    NVPRORES_OK = 0,
+    NVPRORES_ERR_INVALID_PARAMETER = -1,
+    NVPRORES_ERR_UNSUPPORTED_FORMAT = -2,
+    NVPRORES_ERR_BUFFER_TOO_SMALL = -3,
+    NVPRORES_ERR_INVALID_DATA = -4,    /* malformed bitstream (header level) */
+    NVPRORES_ERR_SLICE_ERRORS = -5,    /* frame decoded, some slices damaged */
+    NVPRORES_ERR_SLICE_TOO_LARGE = -6, /* a slice exceeded 65535 bytes */
+    NVPRORES_ERR_NO_DEVICE = -7,
+    NVPRORES_ERR_CUDA = -8,
+    NVPRORES_ERR_OUT_OF_MEMORY = -9,
+    NVPRORES_ERR_NOT_IMPLEMENTED = -10
+};
+
+/* Profiles, numbered like FFmpeg's prores_ks -profile option. */
+enum {
+    NVPRORES_PROFILE_AUTO = -1, /* 4444 for 4:4:4 / alpha input, HQ otherwise */
+    NVPRORES_PROFILE_PROXY = 0, /* apco */
+    NVPRORES_PROFILE_LT = 1,    /* apcs */
+    NVPRORES_PROFILE_STANDARD = 2, /* apcn */
+    NVPRORES_PROFILE_HQ = 3,    /* apch */
+    NVPRORES_PROFILE_4444 = 4,  /* ap4h */
+    NVPRORES_PROFILE_4444XQ = 5 /* ap4x */
+};
+
+/* Quantisation matrix selection (prores_ks -quant_mat). */
+enum {
+    NVPRORES_QMAT_AUTO = -1,
+    NVPRORES_QMAT_PROXY = 0,
+    NVPRORES_QMAT_PROXY_CHROMA = 1,
+    NVPRORES_QMAT_LT = 2,
+    NVPRORES_QMAT_STANDARD = 3,
+    NVPRORES_QMAT_HQ = 4,
+    NVPRORES_QMAT_XQ_LUMA = 5,
+    NVPRORES_QMAT_DEFAULT = 6   /* flat 4, matrices not stored in the header */
+};
+
+enum {
+    NVPRORES_BACKEND_AUTO = 0,  /* CUDA when a device is available */
+    NVPRORES_BACKEND_CPU = 1,
+    NVPRORES_BACKEND_CUDA = 2
+};
+
+enum {
+    NVPRORES_PROGRESSIVE = 0,
+    NVPRORES_INTERLACED_TFF = 1,
+    NVPRORES_INTERLACED_BFF = 2
+};
+
+/* Pixel formats. Planar and semi-planar formats hold little-endian 16-bit
+ * samples. "P10"/"P12" planar formats hold 10/12-bit values in the low bits;
+ * P210/P216 hold values in the high bits of each 16-bit word. */
+enum {
+    NVPRORES_FMT_NONE = 0,
+    NVPRORES_FMT_YUV422P10,   /* 3 planes: Y, Cb, Cr (chroma width ceil(w/2)) */
+    NVPRORES_FMT_YUV444P10,
+    NVPRORES_FMT_YUVA422P10,  /* 4 planes: Y, Cb, Cr, A */
+    NVPRORES_FMT_YUVA444P10,
+    NVPRORES_FMT_YUV422P12,
+    NVPRORES_FMT_YUV444P12,
+    NVPRORES_FMT_YUVA422P12,
+    NVPRORES_FMT_YUVA444P12,
+    NVPRORES_FMT_P210,        /* 2 planes: Y, interleaved CbCr; 10 bits MSB aligned */
+    NVPRORES_FMT_P216,        /* as P210 with 16 significant bits */
+    NVPRORES_FMT_V210,        /* packed 10-bit 4:2:2, 6 pixels in 16 bytes */
+    NVPRORES_FMT_UYVY,        /* packed 8-bit 4:2:2 */
+    NVPRORES_FMT_COUNT
+};
+
+enum {
+    NVPRORES_MEMORY_HOST = 0,
+    NVPRORES_MEMORY_DEVICE = 1  /* CUDA device memory of the codec's device */
+};
+
+/* ---------------------------------------------------------------- structs */
+
+/* Describes a picture in caller memory. linesize is in bytes. Packed
+ * formats use data[0] only; P210/P216 use data[0] (Y) and data[1] (CbCr). */
+typedef struct NvProResImage {
+    int format;      /* NVPRORES_FMT_* */
+    int memory;      /* NVPRORES_MEMORY_* */
+    int width;
+    int height;
+    void* data[4];
+    int linesize[4];
+} NvProResImage;
+
+typedef struct NvProResEncodeParams {
+    int width;
+    int height;
+    int profile;         /* NVPRORES_PROFILE_*, default AUTO */
+    int chroma_444;      /* -1 auto (from profile/format), 0 = 4:2:2, 1 = 4:4:4 */
+    int alpha_bits;      /* 0, 8 or 16; only 4444/4444XQ carry alpha. Default 16 */
+    int mbs_per_slice;   /* 1, 2, 4 or 8. Default 8 */
+    int bits_per_mb;     /* 0 = profile default */
+    int quant_matrix;    /* NVPRORES_QMAT_*, default AUTO */
+    int qscale;          /* 0 = rate control (default), 1..64 = constant quantiser */
+    int interlace;       /* NVPRORES_PROGRESSIVE / _INTERLACED_TFF / _BFF */
+    int color_primaries; /* ISO/IEC 23091-4 codes; 2 = unspecified (default) */
+    int color_trc;
+    int color_matrix;
+    char vendor[4];      /* default "Lavc" (as FFmpeg) */
+    int backend;         /* NVPRORES_BACKEND_* */
+    int device;          /* CUDA device ordinal */
+    int threads;         /* CPU worker threads, 0 = all cores */
+} NvProResEncodeParams;
+
+/* Information from a frame header. */
+typedef struct NvProResFrameInfo {
+    int width;
+    int height;
+    int chroma_444;      /* 1 for 4:4:4, 0 for 4:2:2 */
+    int interlace;       /* NVPRORES_PROGRESSIVE / TFF / BFF */
+    int alpha_bits;      /* 0, 8 or 16 */
+    int color_primaries;
+    int color_trc;
+    int color_matrix;
+    char vendor[4];
+    int frame_size;      /* bytes declared by the frame atom */
+} NvProResFrameInfo;
+
+typedef struct NvProResEncoder NvProResEncoder;
+typedef struct NvProResDecoder NvProResDecoder;
+
+/* ---------------------------------------------------------------- general */
+
+NVPRORES_API const char* nvprores_version(void);
+NVPRORES_API const char* nvprores_error_string(int err);
+NVPRORES_API int nvprores_cuda_device_count(void);
+NVPRORES_API const char* nvprores_backend_name(int backend);
+/* FourCC (as a little-endian MKTAG) for a profile, e.g. 'apch'. */
+NVPRORES_API uint32_t nvprores_profile_fourcc(int profile);
+
+/* Bytes needed for an image of the given format (tightly packed). */
+NVPRORES_API size_t nvprores_image_size(int format, int width, int height);
+/* Fill linesizes/plane pointers for a tightly packed buffer. */
+NVPRORES_API int nvprores_image_fill(NvProResImage* img, int format, int width, int height,
+                                     void* buffer, int memory);
+
+/* Device memory helpers, so callers (and the tests) can stage device images
+ * and packets without linking the CUDA runtime themselves. They return
+ * NVPRORES_ERR_NO_DEVICE in builds without CUDA. */
+NVPRORES_API int nvprores_device_alloc(int device, size_t bytes, void** ptr);
+NVPRORES_API void nvprores_device_free(void* ptr);
+/* to_device = 1: host -> device, 0: device -> host. */
+NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, int to_device);
+
+/* ---------------------------------------------------------------- encoder */
+
+NVPRORES_API void nvprores_encode_params_default(NvProResEncodeParams* p);
+
+/* The input format decides 4:2:2 vs 4:4:4 and alpha when chroma_444 = -1;
+ * pass the format you will encode from. */
+NVPRORES_API NvProResEncoder* nvprores_encoder_create(const NvProResEncodeParams* p,
+                                                       int input_format, int* err);
+NVPRORES_API void nvprores_encoder_destroy(NvProResEncoder* enc);
+NVPRORES_API int nvprores_encoder_backend(const NvProResEncoder* enc);
+NVPRORES_API int nvprores_encoder_profile(const NvProResEncoder* enc);
+/* An upper bound for one compressed frame. */
+NVPRORES_API size_t nvprores_encoder_max_frame_size(const NvProResEncoder* enc);
+
+/* Encode one frame into host memory. *bytes receives the frame size. The
+ * frame flags field order for interlaced streams comes from the params. */
+NVPRORES_API int nvprores_encode(NvProResEncoder* enc, const NvProResImage* img,
+                                 uint8_t* dst, size_t capacity, size_t* bytes);
+
+/* Encode into caller-owned CUDA memory (CUDA backend only). The packet is
+ * complete when the call returns. */
+NVPRORES_API int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResImage* img,
+                                           uint8_t* device_dst, size_t capacity,
+                                           size_t* bytes);
+
+/* ---------------------------------------------------------------- decoder */
+
+/* Parse the frame header only. */
+NVPRORES_API int nvprores_probe(const uint8_t* data, size_t size, NvProResFrameInfo* info);
+
+NVPRORES_API NvProResDecoder* nvprores_decoder_create(int backend, int device, int threads,
+                                                       int* err);
+NVPRORES_API void nvprores_decoder_destroy(NvProResDecoder* dec);
+NVPRORES_API int nvprores_decoder_backend(const NvProResDecoder* dec);
+
+/* Internal reconstruction precision: 10, 12 or 0 = auto (12 for 4:4:4
+ * streams, 10 for 4:2:2, matching FFmpeg's ap4h/ap4x vs apc* choice). */
+NVPRORES_API int nvprores_decoder_set_precision(NvProResDecoder* dec, int bits);
+
+/* Decode one frame (packet in host memory) into `out`. out->width/height must
+ * match the stream. Returns NVPRORES_ERR_SLICE_ERRORS when the picture was
+ * produced but some slices were damaged. */
+NVPRORES_API int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size,
+                                 const NvProResImage* out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NVPRORES_H */
