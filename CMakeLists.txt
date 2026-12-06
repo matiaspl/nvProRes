@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(nvProRes CXX)
+project(nvProRes VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +22,7 @@ set(NVPRORES_WARNINGS -Wall -Wextra -Wno-unused-parameter)
 add_library(nvprores SHARED ${NVPRORES_SOURCES})
 target_include_directories(nvprores PUBLIC include PRIVATE src)
 target_compile_options(nvprores PRIVATE ${NVPRORES_WARNINGS})
-set_target_properties(nvprores PROPERTIES CXX_VISIBILITY_PRESET hidden VERSION 0.1.0 SOVERSION 0)
+set_target_properties(nvprores PROPERTIES CXX_VISIBILITY_PRESET hidden VERSION ${PROJECT_VERSION} SOVERSION 0)
 find_package(Threads REQUIRED)
 target_link_libraries(nvprores PRIVATE Threads::Threads)
 
@@ -157,4 +157,20 @@ if(NVPRORES_WITH_TESTS)
                        $<TARGET_FILE:prorescli_emu> -backend cuda)
     endif()
   endif()
+endif()
+
+# ---- install ---------------------------------------------------------------
+include(GNUInstallDirs)
+install(TARGETS nvprores LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/nvprores.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# nvprores.pc is written at install time so it follows `cmake --install --prefix`
+install(CODE "
+  set(CMAKE_INSTALL_LIBDIR \"${CMAKE_INSTALL_LIBDIR}\")
+  set(CMAKE_INSTALL_INCLUDEDIR \"${CMAKE_INSTALL_INCLUDEDIR}\")
+  set(PROJECT_VERSION \"${PROJECT_VERSION}\")
+  configure_file(\"${CMAKE_CURRENT_SOURCE_DIR}/nvprores.pc.in\" \"${CMAKE_BINARY_DIR}/nvprores.pc\" @ONLY)
+")
+install(FILES ${CMAKE_BINARY_DIR}/nvprores.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+if(NVPRORES_WITH_TESTS)
+  install(TARGETS prorescli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

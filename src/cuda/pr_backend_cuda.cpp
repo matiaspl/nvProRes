@@ -6,6 +6,7 @@
 #include "pr_backend.h"
 #include "pr_cuda.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -168,7 +169,8 @@ public:
                   slot_.ensure(ns * sizeof(int)) && quant_.ensure(ns * sizeof(int)) &&
                   size_.ensure(ns * sizeof(uint32_t)) && offset_.ensure(ns * sizeof(uint32_t)) &&
                   header_.ensure(sizeof(cfg_.frame_header)) && result_.ensure(4 * sizeof(uint32_t)) &&
-                  packet_.ensure(max_frame_size(g));
+                  // grown on demand: the layout pass knows the exact size
+                  packet_.ensure(std::min(max_frame_size(g), (size_t)4 << 20));
         for (int p = 0; ok && p < 3; p++)
             ok = coeff_[p].ensure(ns * g.max_blocks[p] * 64 * sizeof(int16_t), true);
         for (int p = 0; ok && p < 4; p++) {
