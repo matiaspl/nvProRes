@@ -35,6 +35,8 @@ public:
     {
         return NVPRORES_ERR_NOT_IMPLEMENTED;
     }
+    // Device images come from work on this CUDA stream (null: none).
+    virtual int set_input_stream(void* stream) { return NVPRORES_ERR_NOT_IMPLEMENTED; }
 };
 
 class DecoderBackend {
@@ -61,5 +63,6 @@ void cuda_free(void* ptr);
 int cuda_host_alloc(int device, size_t bytes, void** ptr);
 void cuda_host_free(void* ptr);
 int cuda_copy(void* dst, const void* src, size_t bytes, int to_device);
+int cuda_pointer_device(const void* ptr, int* device);
 
 } // namespace nvpr

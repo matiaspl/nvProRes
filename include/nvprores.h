@@ -210,6 +210,10 @@ NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, 
 NVPRORES_API int nvprores_host_alloc(int device, size_t bytes, void** ptr);
 NVPRORES_API void nvprores_host_free(void* ptr);
 
+/* The CUDA device ordinal that owns device memory `ptr`.
+ * NVPRORES_ERR_INVALID_PARAMETER if ptr is not CUDA device memory. */
+NVPRORES_API int nvprores_device_of_pointer(const void* ptr, int* device);
+
 /* ---------------------------------------------------------------- encoder */
 
 NVPRORES_API void nvprores_encode_params_default(NvProResEncodeParams* p);
@@ -234,6 +238,13 @@ NVPRORES_API int nvprores_encode(NvProResEncoder* enc, const NvProResImage* img,
 NVPRORES_API int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResImage* img,
                                            uint8_t* device_dst, size_t capacity,
                                            size_t* bytes);
+
+/* Device images produced on another CUDA stream (a cudaStream_t or CUstream
+ * of the encoder's device, in the device's primary context): every later
+ * frame waits on the GPU for the work queued on `stream` up to its encode or
+ * submit call, without blocking the host. NULL (the default) waits for
+ * nothing beyond the legacy default stream. CUDA backend only. */
+NVPRORES_API int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream);
 
 /* Frames in flight. submit queues a frame and returns without waiting for
  * the GPU; retrieve returns finished frames in submission order. The CUDA

@@ -38,4 +38,6 @@ void cuda_host_free(void*) {}
 
 int cuda_copy(void*, const void*, size_t, int) { return NVPRORES_ERR_NO_DEVICE; }
 
+int cuda_pointer_device(const void*, int*) { return NVPRORES_ERR_NO_DEVICE; }
+
 } // namespace nvpr

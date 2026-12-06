@@ -171,6 +171,12 @@ int nvprores_host_alloc(int device, size_t bytes, void** ptr)
 
 void nvprores_host_free(void* ptr) { cuda_host_free(ptr); }
 
+int nvprores_device_of_pointer(const void* ptr, int* device)
+{
+    if (!ptr || !device) return NVPRORES_ERR_INVALID_PARAMETER;
+    return cuda_pointer_device(ptr, device);
+}
+
 int nvprores_device_copy(void* dst, const void* src, size_t bytes, int to_device)
 {
     if ((!dst || !src) && bytes) return NVPRORES_ERR_INVALID_PARAMETER;
@@ -276,6 +282,13 @@ int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResImage* img, ui
     if (enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
     return enc->impl->encode(to_desc(img), img->memory == NVPRORES_MEMORY_DEVICE, device_dst,
                              capacity, true, bytes);
+}
+
+int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream)
+{
+    if (!enc) return NVPRORES_ERR_INVALID_PARAMETER;
+    if (enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
+    return enc->impl->set_input_stream(stream);
 }
 
 int nvprores_encode_submit(NvProResEncoder* enc, const NvProResImage* img, void* opaque)

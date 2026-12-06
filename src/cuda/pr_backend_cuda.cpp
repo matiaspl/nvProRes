@@ -526,6 +526,12 @@ public:
 
     bool supports_async() const override { return true; }
 
+    int set_input_stream(void* stream) override
+    {
+        input_stream_ = static_cast<cudaStream_t>(stream);
+        return NVPRORES_OK;
+    }
+
     int submit(const ImageDesc& img, bool img_device) override
     {
         if ((int)queue_.size() >= depth_) return NVPRORES_ERR_AGAIN;
@@ -581,6 +587,7 @@ private:
     struct Slot {
         Stream stream;
         cudaEvent_t done = nullptr;   // recorded after the frame's last work
+        cudaEvent_t input = nullptr;  // the input stream's work, waited on
         GraphCache core;
         gpu::EncParams params;
         DevBuf est, qest, work, work_count, qall, alpha_est, nodes, slot, quant, size, row_size,
@@ -591,6 +598,7 @@ private:
         ~Slot()
         {
             if (done) cudaEventDestroy(done);
+            if (input) cudaEventDestroy(input);
         }
     };
 
@@ -609,6 +617,7 @@ private:
     {
         TRY(S.stream.create());
         CK(cudaEventCreateWithFlags(&S.done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&S.input, cudaEventDisableTiming));
         const EncGeom& g = cfg_.g;
         const size_t ns = (size_t)g.total_slices;
         const int cw = g.chroma_factor == 3 ? g.width : (g.width + 1) / 2;
@@ -673,6 +682,10 @@ private:
     int start(Slot& S, const ImageDesc& img, bool img_device)
     {
         cudaStream_t s = S.stream.get();
+        if (img_device && input_stream_) {
+            CK(cudaEventRecord(S.input, input_stream_));
+            CK(cudaStreamWaitEvent(s, S.input, 0));
+        }
         ImageDesc src = img;
         if (!img_device) {
             if (!S.staging.ensure(img.format, img.width, img.height)) return NVPRORES_ERR_OUT_OF_MEMORY;
@@ -726,6 +739,7 @@ private:
     int last_slot_error_ = NVPRORES_OK;
     std::deque<int> queue_;             // queued slots, oldest first
     int next_ = 0;                      // slot for the next submit
+    cudaStream_t input_stream_ = nullptr;
     ThreadPool pool_;                   // staging copies
 };
 
@@ -941,6 +955,18 @@ int cuda_host_alloc(int device, size_t bytes, void** ptr)
 void cuda_host_free(void* ptr)
 {
     if (ptr) cudaFreeHost(ptr);
+}
+
+int cuda_pointer_device(const void* ptr, int* device)
+{
+    cudaPointerAttributes a;
+    if (cudaPointerGetAttributes(&a, ptr) != cudaSuccess) {
+        cudaGetLastError();
+        return NVPRORES_ERR_INVALID_PARAMETER;
+    }
+    if (a.type != cudaMemoryTypeDevice) return NVPRORES_ERR_INVALID_PARAMETER;
+    *device = a.device;
+    return NVPRORES_OK;
 }
 
 int cuda_copy(void* dst, const void* src, size_t bytes, int to_device)
