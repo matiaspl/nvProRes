@@ -55,12 +55,17 @@ for every test:
 | Decode precision 10 or 12 bit | done (default 12 for 4:4:4 streams, 10 for 4:2:2) |
 | Host or CUDA device memory for images and packets | done (packets in device memory for encode only) |
 | FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
-| CUDA kernels on real hardware | **not yet run on a GPU**, see below |
+| CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
 
 ### What has been verified, and how
 
-No GPU was available when this was written. The CUDA backend has been checked
-in three ways:
+On real hardware (2026-12-06, RTX 4000 Ada, sm_89, CUDA 13.1 via clang 22):
+`ctest` 6 of 6, `prores_gpu_tests verify` identical to the CPU backend in
+every case, FFmpeg parity through the CUDA backend 25 of 25, and
+`ffmpeg/test_wrapper.sh` 10 of 10 on both backends. Details and speed are in
+[Performance](#performance).
+
+Before that run, the CUDA backend was checked without a GPU in three ways:
 
 1. The first version compiled with nvcc 13.5 and with clang 18 for sm_75,
    sm_86 and sm_89, with no register spills on sm_86. Since the performance
@@ -80,13 +85,28 @@ in three ways:
    of 25 cases against FFmpeg 9.1, and so does the FFmpeg wrapper's test
    (`ffmpeg/test_wrapper.sh`) with `-backend cuda`.
 
-The emulator checks the logic, not GPU timing or memory behaviour. Run
-`prores_gpu_tests verify` and `prores_gpu_tests bench` on a real device
-before relying on it. No GPU performance figures are published until then.
+The emulator checks the logic, not GPU timing or memory behaviour. To check a
+new GPU or toolchain, run `tools/gpu_bench.sh`.
 
-The CPU backend runs at the same speed as `prores_ks` because it is the same
-algorithm. On 4 cores, 30 frames of noisy 1080p HQ took 20.4 s against 20.6 s
-for `prores_ks`.
+### Performance
+
+Point-in-time measurements, each tied to a commit and a machine:
+
+- [2026-12-06, RTX 4000 Ada, FFmpeg 9.1](docs/benchmarks/2026-12-06-rtx4000ada.md)
+
+Summary of that run, through FFmpeg 9.1 on 4 vCPUs, packets byte-identical
+to `prores_ks` in every case:
+
+| Clean `testsrc2` source | Encode: `prores_ks` / CUDA | Decode: `prores` SIMD / CUDA |
+| --- | ---: | ---: |
+| 1080p HQ | 15.8 / 16.2 fps | 453 / 411 fps |
+| 2160p HQ | 4.1 / 13.9 fps | 111 / 126 fps |
+| 2160p 4444 + alpha | 3.6 / 19.8 fps | 51 / 51 fps |
+
+On heavily noisy sources CUDA encodes 4.7-20x faster than `prores_ks`. Both
+are much slower there, because noise sends most slices into the overquant
+search. Through the C API with page-locked memory, the CUDA backend encodes
+2160p HQ at 52 fps and decodes it at 284 fps.
 
 ## Build
 
