@@ -55,6 +55,59 @@ PR_HD int pr_max(int a, int b) { return a > b ? a : b; }
 PR_HD int pr_abs(int a) { return a < 0 ? -a : a; }
 PR_HD int pr_clip(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+// Load through the read-only data cache on the GPU (data the running kernel
+// never writes: tables, coefficients from an earlier kernel, the packet).
+template <class T>
+PR_HD T pr_ldg(const T* p)
+{
+#if defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+PR_HD uint32_t pr_umulhi(uint32_t a, uint32_t b)
+{
+#if defined(__CUDA_ARCH__)
+    return __umulhi(a, b);
+#else
+    return (uint32_t)(((uint64_t)a * b) >> 32);
+#endif
+}
+
+// Exact division by a quantiser for numerators with |x| < 2^16, by a
+// multiply instead of a hardware/software divide. With m = ceil(2^32 / d)
+// and e = m * d - 2^32 < d, floor(x * m / 2^32) = floor(x / d) whenever
+// x * e < 2^32, which holds for x < 2^16 and d <= 2^16. d == 1 uses m = 0.
+// Results follow C semantics: the quotient truncates towards zero.
+// Coefficients are int16 and DC values minus 0x4000 lie in
+// [-49152, 16383], so every numerator the coder divides is in range.
+struct QDiv {
+    uint32_t m, d;
+    int neg;
+    PR_HD void init(int div)
+    {
+        neg = div < 0;
+        d = (uint32_t)(neg ? -div : div);
+        m = d > 1 ? 0xffffffffu / d + 1 : 0;
+    }
+    // |x| / |d| for 0 <= ax < 2^16
+    PR_HD uint32_t uquot(uint32_t ax) const { return m ? pr_umulhi(ax, m) : ax; }
+    // x / d
+    PR_HD int quot(int x) const
+    {
+        uint32_t q = uquot((uint32_t)pr_abs(x));
+        return ((x < 0) != (neg != 0)) ? -(int)q : (int)q;
+    }
+    // |x| % d (prores_ks takes the remainder of the absolute value)
+    PR_HD int abs_rem(int x) const
+    {
+        uint32_t ax = (uint32_t)pr_abs(x);
+        return (int)(ax - uquot(ax) * d);
+    }
+};
+
 // Codebook tables (proresdata.c) as switches so they need no memory on device.
 PR_HD uint32_t dc_codebook(int i)
 {
@@ -158,7 +211,7 @@ struct BitReader {
     PR_HD void refill()
     {
         while (cbits <= 56) {
-            uint64_t byte = next < size ? buf[next] : 0;
+            uint64_t byte = next < size ? pr_ldg(buf + next) : 0;
             next++;
             cache |= byte << (56 - cbits);
             cbits += 8;
@@ -400,7 +453,7 @@ PR_HD int map_qscale(int q)
 // clipped samples on output. bits is 10 or 12.
 PR_HD void idct_put_block(int16_t* b, const uint8_t* qbase, int qscale, int bits)
 {
-    for (int i = 0; i < 64; i++) b[i] = dequant(b[i], scaled_qmat(qbase[i], qscale));
+    for (int i = 0; i < 64; i++) b[i] = dequant(b[i], scaled_qmat(pr_ldg(qbase + i), qscale));
     if (bits == 10) {
         for (int i = 0; i < 8; i++) idct_row<Idct10>(b + i * 8);
         for (int i = 0; i < 8; i++) {
@@ -460,18 +513,20 @@ PR_HD int get_sign(int x) { return x >> 31; }
 PR_HD int make_code(int x) { return (int)((uint32_t)x * 2u) ^ get_sign(x); }
 
 // Quantiser entry of position k at scale q, as prores_ks builds it.
-PR_HD int qm_at(const uint8_t* mat, int k, int q) { return (int16_t)(mat[k] * q); }
+PR_HD int qm_at(const uint8_t* mat, int k, int q) { return (int16_t)(pr_ldg(mat + k) * q); }
 
 template <class W>
 PR_HD void encode_dcs(W& pb, const int16_t* blocks, int blocks_per_slice, int scale)
 {
+    QDiv qd;
+    qd.init(scale);
     int codebook = 5;
-    int prev_dc = (blocks[0] - 0x4000) / scale;
+    int prev_dc = qd.quot(pr_ldg(blocks) - 0x4000);
     encode_vlc(pb, FIRST_DC_CB, make_code(prev_dc));
     int sign = 0;
     blocks += 64;
     for (int i = 1; i < blocks_per_slice; i++, blocks += 64) {
-        int dc = (blocks[0] - 0x4000) / scale;
+        int dc = qd.quot(pr_ldg(blocks) - 0x4000);
         int delta = dc - prev_dc;
         int new_sign = get_sign(delta);
         delta = (delta ^ sign) - sign;
@@ -490,10 +545,11 @@ PR_HD void encode_acs(W& pb, const int16_t* blocks, int blocks_per_slice, const 
     int prev_run = 4, prev_level = 2, run = 0;
     int max_coeffs = blocks_per_slice << 6;
     for (int i = 1; i < 64; i++) {
-        int k = scan[i];
-        int qm = qm_at(mat, k, q);
+        int k = pr_ldg(scan + i);
+        QDiv qd;
+        qd.init(qm_at(mat, k, q));
         for (int idx = k; idx < max_coeffs; idx += 64) {
-            int level = blocks[idx] / qm;
+            int level = qd.quot(pr_ldg(blocks + idx));
             if (level) {
                 int abs_level = pr_abs(level);
                 encode_vlc(pb, run_to_cb(prev_run), run);
@@ -522,15 +578,18 @@ PR_HD void encode_plane(W& pb, const int16_t* blocks, int blocks_per_slice, cons
 // estimate_dcs, including prores_ks's double count of block 1's error.
 PR_HD int estimate_dcs(int* error, const int16_t* blocks, int blocks_per_slice, int scale)
 {
+    QDiv qd;
+    qd.init(scale);
     int codebook = 5;
-    int prev_dc = (blocks[0] - 0x4000) / scale;
+    int prev_dc = qd.quot(pr_ldg(blocks) - 0x4000);
     int bits = estimate_vlc(FIRST_DC_CB, make_code(prev_dc));
     int sign = 0;
     blocks += 64;
-    *error += pr_abs(blocks[0] - 0x4000) % scale;
+    *error += qd.abs_rem(pr_ldg(blocks) - 0x4000);
     for (int i = 1; i < blocks_per_slice; i++, blocks += 64) {
-        int dc = (blocks[0] - 0x4000) / scale;
-        *error += pr_abs(blocks[0] - 0x4000) % scale;
+        const int v = pr_ldg(blocks) - 0x4000;
+        int dc = qd.quot(v);
+        *error += qd.abs_rem(v);
         int delta = dc - prev_dc;
         int new_sign = get_sign(delta);
         delta = (delta ^ sign) - sign;
@@ -549,11 +608,13 @@ PR_HD int estimate_acs(int* error, const int16_t* blocks, int blocks_per_slice, 
     int prev_run = 4, prev_level = 2, run = 0, bits = 0;
     int max_coeffs = blocks_per_slice << 6;
     for (int i = 1; i < 64; i++) {
-        int k = scan[i];
-        int qm = qm_at(mat, k, q);
+        int k = pr_ldg(scan + i);
+        QDiv qd;
+        qd.init(qm_at(mat, k, q));
         for (int idx = k; idx < max_coeffs; idx += 64) {
-            int level = blocks[idx] / qm;
-            *error += pr_abs(blocks[idx]) % qm;
+            const int v = pr_ldg(blocks + idx);
+            int level = qd.quot(v);
+            *error += qd.abs_rem(v);
             if (level) {
                 int abs_level = pr_abs(level);
                 bits += estimate_vlc(run_to_cb(prev_run), run);
@@ -744,7 +805,7 @@ PR_HD bool decode_acs(BitReader& br, int16_t* out, int blocks_per_slice, const u
 
         uint32_t i = pos >> log2_block_count;
         int sign = -(int)br.get1();
-        out[((pos & block_mask) << 6) + scan[i]] = (int16_t)(int)((level ^ (uint32_t)sign) - (uint32_t)sign);
+        out[((pos & block_mask) << 6) + pr_ldg(scan + i)] = (int16_t)(int)((level ^ (uint32_t)sign) - (uint32_t)sign);
     }
     return true;
 }

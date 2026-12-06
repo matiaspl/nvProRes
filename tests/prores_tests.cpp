@@ -4,6 +4,7 @@
  * backend is checked against it by prores_gpu_tests).
  */
 #include "nvprores.h"
+#include "pr_core.h"
 
 #include <cmath>
 #include <cstdint>
@@ -412,8 +413,39 @@ void test_damage()
 
 } // namespace
 
+// QDiv against the hardware divide: every divisor up to 2^15 (quantisers
+// reach 63 * 128) and every numerator magnitude below 2^16, then signed
+// numerators and divisors over a sample.
+void test_qdiv()
+{
+    long long bad = 0;
+    for (int d = 1; d <= 32768; d++) {
+        nvpr::QDiv qd;
+        qd.init(d);
+        for (uint32_t x = 0; x < 65536; x++)
+            if (qd.uquot(x) != x / (uint32_t)d) bad++;
+    }
+    CHECK(bad == 0, "qdiv unsigned: %lld mismatches", bad);
+    bad = 0;
+    for (int d = -300; d <= 300; d++) {
+        if (!d) continue;
+        nvpr::QDiv qd;
+        qd.init(d);
+        for (int x = -65535; x <= 65535; x++)
+            if (qd.quot(x) != x / d || qd.abs_rem(x) != (x < 0 ? -x : x) % d) bad++;
+    }
+    for (int d = 1; d <= 32768; d += 97) {
+        nvpr::QDiv qd;
+        qd.init(d);
+        for (int x = -65535; x <= 65535; x++)
+            if (qd.quot(x) != x / d || qd.abs_rem(x) != (x < 0 ? -x : x) % d) bad++;
+    }
+    CHECK(bad == 0, "qdiv signed: %lld mismatches", bad);
+}
+
 int main()
 {
+    test_qdiv();
     test_basics();
     test_params();
     test_roundtrip();

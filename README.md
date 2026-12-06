@@ -32,8 +32,10 @@ for every test:
      overquant search .............. k_overquant    thread / slice
      per-row trellis ............... k_trellis      thread / MB row
         |
-   layout: exact slice sizes,
-   offsets, frame/picture headers .. k_layout       one thread
+   layout: exact slice sizes ....... k_slice_sizes  thread / slice
+     sums per MB row ............... k_row_sizes    thread / MB row
+     row offsets, frame/picture
+     headers ....................... k_layout       one thread (walks rows)
         |
    Rice / Exp-Golomb + alpha runs,
    written into the final packet ... k_encode       thread / (slice, plane)
@@ -261,10 +263,19 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   warp intrinsics. Each thread owns one output, so its arithmetic is exactly
   the CPU's, and the emulator can run the kernels unchanged. This favours
   correctness over peak speed.
+- **Cheap paths inside the per-thread model.** Quantiser division is a
+  multiply by an exact 32-bit reciprocal (`QDiv` in `pr_core.h`, checked
+  against the hardware divide for every divisor up to 2^15 and every
+  16-bit numerator by `prores_tests`). This also speeds up the CPU backend.
+  Kernels index with 32-bit arithmetic and 2-D grids, so there is no 64-bit
+  division. Read-only data goes through `__ldg`. 8x8 blocks move as 16-byte
+  vector loads and stores, and plane rows are padded to 128 bytes on the
+  GPU so that is the common case. The decoder clears coefficients with
+  `cudaMemsetAsync` instead of per-thread loops.
 - **Known performance limits**, the obvious targets once profiled on
   hardware:
   - rate estimation runs a full slice per thread for each quantiser;
-  - layout is a single-thread prefix sum;
+  - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane;
   - host-memory images go through pageable copies.
 
