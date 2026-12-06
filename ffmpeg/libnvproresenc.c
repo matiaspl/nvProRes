@@ -9,15 +9,15 @@
  * Option names and defaults follow prores_ks; -q:v selects a fixed
  * quantiser exactly as there.
  *
- * Up to -frames_in_flight frames are encoded at once (the library's
- * submit/retrieve API), so packets come out that many frames behind the
- * input. CUDA frames (hwupload, NVDEC) are encoded in place; they must live
+ * Up to -frames_in_flight frames (default 8 for CUDA frames, 3 for host
+ * frames) are encoded at once (the library's submit/retrieve API), so
+ * packets come out that many frames behind the input. CUDA frames (hwupload, NVDEC) are encoded in place; they must live
  * in the device's primary CUDA context
  * (-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu with the
  * hwupload filter; hwupload_cuda makes a context of its own). Their software
  * format must be one of the three software formats (yuva444p10 for 4444
- * with alpha) or p210/p216; name it before the upload, e.g.
- * format=yuva444p10le,hwupload or format=p210le,hwupload.
+ * with alpha) or p210/p216; name the source's own format before the upload,
+ * e.g. format=yuv422p10le,hwupload (a conversion costs a swscale pass).
  */
 #include "config.h"
 
@@ -213,6 +213,13 @@ static av_cold int nvpr_encode_init(AVCodecContext* avctx)
     } else {
         s->format = map_format(avctx->pix_fmt);
     }
+    /* auto: CUDA frames keep the GPU busier with more frames at once (one
+     * 1080p frame does not fill it); host frames are limited by the copy
+     * into page-locked memory, which more frames do not help. Measured on
+     * an RTX 4000 Ada: 1080p CUDA frames reach 92-95% of FFmpeg's own
+     * upload rate at 8, 60-65% at 3. About 30 MB per frame at 1080p, 130 MB
+     * at 2160p 4444. */
+    if (s->depth <= 0) s->depth = s->memory == NVPRORES_MEMORY_DEVICE ? 8 : 3;
     if (s->format == NVPRORES_FMT_NONE) return AVERROR(EINVAL);
     s->next = av_frame_alloc();
     if (!s->next) return AVERROR(ENOMEM);
@@ -372,8 +379,9 @@ static const AVOption options[] = {
     { "cpu_threads", "CPU threads: the CPU backend's workers, the CUDA backend's copies of "
       "frames into page-locked memory (0 = all cores / up to 8)", OFFSET(threads),
       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 256, VE },
-    { "frames_in_flight", "frames encoded at once (output is delayed by as many)", OFFSET(depth),
-      AV_OPT_TYPE_INT, { .i64 = 3 }, 1, 8, VE },
+    { "frames_in_flight", "frames encoded at once, output is delayed by as many "
+      "(0 = auto: 8 for CUDA frames, 3 for host frames)", OFFSET(depth),
+      AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 8, VE },
     { NULL }
 };
 

@@ -88,6 +88,8 @@ case " $backends " in
         # the upload format is named: left to itself FFmpeg may pick
         # yuv422p16, which the encoder does not take. p210 holds the 10-bit
         # samples exactly; FFmpeg's conversion to p216 does not.
+        run_hw hw_422     "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 12 "-profile:v hq"
+        run_hw hw_422_d1  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 6 "-profile:v hq -frames_in_flight 1"
         run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
         run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
         run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"

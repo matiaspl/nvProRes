@@ -177,6 +177,15 @@ done
 
 # Same frames through FFmpeg's codecs and prores_cuda, in one binary.
 # Sources live in RAM; -benchmark gives wall time ("rtime").
+# glibc.malloc.hugetlb=1: FFmpeg's rawvideo demuxer allocates every frame
+# afresh, above glibc's mmap threshold at 2160p (66 MB for yuva444p10), and
+# faulting those pages in capped FFmpeg itself at ~25 fps there; with
+# transparent huge pages it reads 2160p 4444 at ~80 fps. It applies to
+# every row, FFmpeg's own codecs included. GPU_BENCH_HUGETLB=0 turns it off.
+if [ "${GPU_BENCH_HUGETLB:-1}" != 0 ]; then
+    export GLIBC_TUNABLES=glibc.malloc.hugetlb=1${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}
+    say "FFmpeg runs with GLIBC_TUNABLES=$GLIBC_TUNABLES (transparent huge pages for malloc)"
+fi
 shm=/dev/shm/nvprores_bench
 [ -d /dev/shm ] || shm=$work/tmp
 mkdir -p "$shm"
@@ -191,9 +200,13 @@ timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  rtime"
 }
 pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-12; }
 
-bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
+# FRAMES is for prores_cuda and FFmpeg alone: GPU encode is fast enough that
+# a short run measures startup (context, slots, graph recording; ~0.3 s).
+# prores_ks and the CPU backend, which take seconds a frame on noisy
+# sources, stop after SLOW frames.
+bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW "encoder opts" [filter]
     case " ${GPU_BENCH_CASES:-all} " in *" all "*|*" $1 "*) ;; *) return ;; esac
-    local name=$1 size=$2 pix=$3 frames=$4 opts=$5 vf=${6:-}
+    local name=$1 size=$2 pix=$3 frames=$4 slow=$5 opts=$6 vf=${7:-}
     local src=$shm/$name.yuv
     $ff -v error -y -f lavfi -i "testsrc2=s=$size:r=25,format=$pix${noise:+,$noise}" \
         -frames:v "$frames" -f rawvideo "$src" || { say "   $name: source failed"; return; }
@@ -202,21 +215,20 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say "-- $name: $size $pix, $frames frames, $opts, source: testsrc2${noise:+ + $noise}"
     say "   encode (raw frames in RAM -> packets, null output)"
     say "     FFmpeg alone (no encode)   $(timeit "$frames" $in -c:v wrapped_avframe -f null -)  (reading and passing the frames)"
-    say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
-    say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
+    say "     prores_ks (FFmpeg)         $(timeit "$slow" $in -frames:v "$slow" -c:v prores_ks $opts -f null -)  ($slow frames)"
+    say "     prores_cuda -backend cpu   $(timeit "$slow" $in -frames:v "$slow" -c:v prores_cuda -backend cpu $opts -f null -)  ($slow frames)"
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
     say "       ... -frames_in_flight 1  $(timeit "$frames" $in -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
     if [ -n "$ff_cuda" ]; then
-        # 10-bit 4:2:2 goes up as p210 (exact); other formats as they are
-        local up=$pix
-        [ "$pix" = yuv422p10le ] && up=p210le
-        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=$up,hwupload"
+        # uploaded as they are: a conversion would add a swscale pass
+        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=$pix,hwupload"
+        say "     FFmpeg alone + hwupload    $(timeit "$frames" $hw -c:v wrapped_avframe -f null -)  (reading and uploading, no encode)"
         say "     prores_cuda, CUDA frames   $(timeit "$frames" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov"
-    $ff -v error -y $in -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1
-    if ! $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$shm/nv.mov" >>"$elog" 2>&1 ||
+    $ff -v error -y $in -frames:v "$slow" -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1
+    if ! $ff -v error -y $in -frames:v "$slow" -c:v prores_cuda -backend cuda $opts "$shm/nv.mov" >>"$elog" 2>&1 ||
        [ ! -s "$shm/nv.mov" ]; then
         say "     packets: not compared (prores_cuda -backend cuda encode failed, see $elog)"
     elif [ "$(pktsum "$shm/ks.mov" 2>>"$elog")" = "$(pktsum "$shm/nv.mov" 2>>"$elog")" ]; then
@@ -239,15 +251,15 @@ say "== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same
 # quantiser and fall into the overquant search, which re-estimates the slice
 # at every quantiser up to 128. The *_clean cases show ordinary content.
 noise=noise=alls=8:allf=t
-bench_ff hq_1080     1920x1080 yuv422p10le 120 "-profile:v hq"
-bench_ff proxy_1080  1920x1080 yuv422p10le 120 "-profile:v proxy"
-bench_ff hq_2160     3840x2160 yuv422p10le 60  "-profile:v hq"
-bench_ff 4444a_2160  3840x2160 yuva444p10le 30 "-profile:v 4444"
-bench_ff hq_1080i    1920x1080 yuv422p10le 120 "-profile:v hq -flags +ildct" setfield=tff
+bench_ff hq_1080     1920x1080 yuv422p10le 480 120 "-profile:v hq"
+bench_ff proxy_1080  1920x1080 yuv422p10le 480 120 "-profile:v proxy"
+bench_ff hq_2160     3840x2160 yuv422p10le 120 60  "-profile:v hq"
+bench_ff 4444a_2160  3840x2160 yuva444p10le 60 30  "-profile:v 4444"
+bench_ff hq_1080i    1920x1080 yuv422p10le 480 120 "-profile:v hq -flags +ildct" setfield=tff
 noise=
-bench_ff hq_1080_clean    1920x1080 yuv422p10le 120 "-profile:v hq"
-bench_ff hq_2160_clean    3840x2160 yuv422p10le 60  "-profile:v hq"
-bench_ff 4444a_2160_clean 3840x2160 yuva444p10le 30 "-profile:v 4444"
+bench_ff hq_1080_clean    1920x1080 yuv422p10le 480 120 "-profile:v hq"
+bench_ff hq_2160_clean    3840x2160 yuv422p10le 120 60  "-profile:v hq"
+bench_ff 4444a_2160_clean 3840x2160 yuva444p10le 60 30  "-profile:v 4444"
 
 say ""
 say "done. logs: $logs"
