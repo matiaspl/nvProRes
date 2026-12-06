@@ -20,6 +20,12 @@
 #include <string>
 #include <vector>
 
+#if defined(NVPRORES_TEST_EMU)
+namespace cuda_emu {
+long long graph_launches();
+}
+#endif
+
 namespace {
 
 int g_fail = 0;
@@ -183,6 +189,19 @@ struct DeviceImage {
     }
 };
 
+// Page-locked host copies, for the direct DMA paths.
+struct PinnedBuffer {
+    void* mem = nullptr;
+    size_t size = 0;
+    ~PinnedBuffer() { nvprores_host_free(mem); }
+    bool init(size_t n)
+    {
+        size = n;
+        return nvprores_host_alloc(0, n, &mem) == 0;
+    }
+    uint8_t* data() const { return static_cast<uint8_t*>(mem); }
+};
+
 // Range of slice quantisers used in a packet (to show which rate control
 // paths a case exercised).
 void quant_range(const std::vector<uint8_t>& pkt, int* lo, int* hi)
@@ -301,6 +320,19 @@ void run_case(const Case& c, int frames)
             } else {
                 EXPECT(false, "device alloc failed");
             }
+            // page-locked input image and packet
+            PinnedBuffer pin_img, pin_pkt;
+            if (pin_img.init(im.buf.size()) && pin_pkt.init(max_pkt)) {
+                std::memcpy(pin_img.data(), im.buf.data(), im.buf.size());
+                NvProResImage pi;
+                nvprores_image_fill(&pi, c.format, c.w, c.h, pin_img.data(), NVPRORES_MEMORY_HOST);
+                size_t n = 0;
+                int e = nvprores_encode(gpu, &pi, pin_pkt.data(), max_pkt, &n);
+                EXPECT(e == 0 && n == a.size() && std::memcmp(pin_pkt.data(), a.data(), n) == 0,
+                       "pinned encode differs (err %d)", e);
+            } else {
+                EXPECT(false, "host alloc failed");
+            }
             // too small a host buffer
             std::vector<uint8_t> small(64);
             size_t n = 0;
@@ -342,6 +374,17 @@ void run_case(const Case& c, int frames)
                 int e = nvprores_decode(dgpu, a.data(), a.size(), &dout.img);
                 nvprores_device_copy(like.buf.data(), dout.mem, like.buf.size(), 0);
                 EXPECT(e == 0 && like.buf == x, "device-output decode differs (err %d)", e);
+            }
+            // page-locked packet and output image
+            PinnedBuffer pin_pkt, pin_out;
+            if (pin_pkt.init(a.size()) && pin_out.init(x.size())) {
+                std::memcpy(pin_pkt.data(), a.data(), a.size());
+                std::memset(pin_out.data(), 0x5A, x.size());
+                NvProResImage po;
+                nvprores_image_fill(&po, of, c.w, c.h, pin_out.data(), NVPRORES_MEMORY_HOST);
+                int e = nvprores_decode(dgpu, pin_pkt.data(), a.size(), &po);
+                EXPECT(e == 0 && std::memcmp(pin_out.data(), x.data(), x.size()) == 0,
+                       "pinned decode differs (err %d)", e);
             }
         }
     }
@@ -421,6 +464,16 @@ int verify(bool quick)
         run_case(c, quick ? 2 : 3);
     }
     damaged_streams();
+#if defined(NVPRORES_TEST_EMU)
+    {
+        const char* ge = std::getenv("NVPRORES_CUDA_GRAPHS");
+        const bool graphs = !(ge && ge[0] == '0');
+        long long gl = cuda_emu::graph_launches();
+        std::printf("graph launches: %lld\n", gl);
+        EXPECT(graphs ? gl > 0 : gl == 0, "graph launches %lld with graphs %s", gl,
+               graphs ? "on" : "off");
+    }
+#endif
     std::printf(g_fail ? "verify: %d failures\n" : "verify: all cases identical\n", g_fail);
     return g_fail ? 1 : 0;
 }
@@ -453,25 +506,55 @@ int bench(int w, int h, int frames)
             std::printf("  %s: create failed (%d)\n", nvprores_backend_name(backend), e);
             continue;
         }
-        std::vector<uint8_t> pkt(nvprores_encoder_max_frame_size(enc));
-        size_t n = 0, total = 0;
-        nvprores_encode(enc, &imgs[0].img, pkt.data(), pkt.size(), &n);   // warm up
-        double t0 = now();
-        for (int f = 0; f < frames; f++) {
-            nvprores_encode(enc, &imgs[(size_t)f % imgs.size()].img, pkt.data(), pkt.size(), &n);
-            total += n;
+        // Host memory as pageable vectors, then (CUDA only) page-locked.
+        for (int pinned = 0; pinned < (backend == NVPRORES_BACKEND_CUDA ? 2 : 1); pinned++) {
+            const size_t max_pkt = nvprores_encoder_max_frame_size(enc);
+            const size_t img_bytes = nvprores_image_size(NVPRORES_FMT_YUV422P10, w, h);
+            std::vector<uint8_t> pkt_v, out_v;
+            std::vector<std::vector<uint8_t>> src_v;
+            PinnedBuffer pkt_p, out_p, src_p[4];
+            uint8_t* pkt = nullptr;
+            uint8_t* out = nullptr;
+            NvProResImage src[4];
+            if (pinned) {
+                bool ok = pkt_p.init(max_pkt) && out_p.init(img_bytes);
+                for (int i = 0; ok && i < 4; i++) ok = src_p[i].init(img_bytes);
+                if (!ok) {
+                    std::printf("  cuda: host alloc failed\n");
+                    break;
+                }
+                pkt = pkt_p.data();
+                out = out_p.data();
+            } else {
+                pkt_v.resize(max_pkt);
+                out_v.resize(img_bytes);
+                src_v.resize(4);
+                pkt = pkt_v.data();
+                out = out_v.data();
+            }
+            for (int i = 0; i < 4; i++) {
+                uint8_t* b = pinned ? src_p[i].data() : (src_v[i] = imgs[i].buf, src_v[i].data());
+                if (pinned) std::memcpy(b, imgs[i].buf.data(), img_bytes);
+                nvprores_image_fill(&src[i], NVPRORES_FMT_YUV422P10, w, h, b, NVPRORES_MEMORY_HOST);
+            }
+            size_t n = 0, total = 0;
+            nvprores_encode(enc, &src[0], pkt, max_pkt, &n);   // warm up
+            double t0 = now();
+            for (int f = 0; f < frames; f++) {
+                nvprores_encode(enc, &src[f % 4], pkt, max_pkt, &n);
+                total += n;
+            }
+            double te = now() - t0;
+            NvProResImage oi;
+            nvprores_image_fill(&oi, NVPRORES_FMT_YUV422P10, w, h, out, NVPRORES_MEMORY_HOST);
+            nvprores_decode(dec, pkt, n, &oi);
+            t0 = now();
+            for (int f = 0; f < frames; f++) nvprores_decode(dec, pkt, n, &oi);
+            double td = now() - t0;
+            std::printf("  %-4s encode %7.1f fps (%.1f Mbit/frame)  decode %7.1f fps  (%s host memory)\n",
+                        nvprores_backend_name(backend), frames / te, total * 8.0 / frames / 1e6,
+                        frames / td, pinned ? "page-locked" : "pageable");
         }
-        double te = now() - t0;
-        std::vector<uint8_t> out(nvprores_image_size(NVPRORES_FMT_YUV422P10, w, h));
-        NvProResImage oi;
-        nvprores_image_fill(&oi, NVPRORES_FMT_YUV422P10, w, h, out.data(), NVPRORES_MEMORY_HOST);
-        nvprores_decode(dec, pkt.data(), n, &oi);
-        t0 = now();
-        for (int f = 0; f < frames; f++) nvprores_decode(dec, pkt.data(), n, &oi);
-        double td = now() - t0;
-        std::printf("  %-4s encode %7.1f fps (%.1f Mbit/frame)  decode %7.1f fps  (host memory)\n",
-                    nvprores_backend_name(backend), frames / te, total * 8.0 / frames / 1e6,
-                    frames / td);
         nvprores_encoder_destroy(enc);
         nvprores_decoder_destroy(dec);
     }

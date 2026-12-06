@@ -149,6 +149,14 @@ int nvprores_device_alloc(int device, size_t bytes, void** ptr)
 
 void nvprores_device_free(void* ptr) { cuda_free(ptr); }
 
+int nvprores_host_alloc(int device, size_t bytes, void** ptr)
+{
+    if (!ptr) return NVPRORES_ERR_INVALID_PARAMETER;
+    return cuda_host_alloc(device, bytes, ptr);
+}
+
+void nvprores_host_free(void* ptr) { cuda_host_free(ptr); }
+
 int nvprores_device_copy(void* dst, const void* src, size_t bytes, int to_device)
 {
     if ((!dst || !src) && bytes) return NVPRORES_ERR_INVALID_PARAMETER;

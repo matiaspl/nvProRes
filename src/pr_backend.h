@@ -38,6 +38,8 @@ int cuda_device_count();
 // Device memory helpers behind the public nvprores_device_* functions.
 int cuda_alloc(int device, size_t bytes, void** ptr);
 void cuda_free(void* ptr);
+int cuda_host_alloc(int device, size_t bytes, void** ptr);
+void cuda_host_free(void* ptr);
 int cuda_copy(void* dst, const void* src, size_t bytes, int to_device);
 
 } // namespace nvpr

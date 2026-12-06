@@ -18,6 +18,7 @@
  *   k_layout        row offsets, frame/picture headers      1 thread
  *   k_encode        slice offset, slice table entry,
  *                   entropy coding into the final packet    thread / (slice, plane)
+ *   k_copy_out      frame -> caller buffer or mapped host   thread / 16 bytes
  *
  * Decoder pipeline:
  *   k_dec_entropy   slice header + VLC decode into          thread / (slice, plane)
@@ -35,7 +36,7 @@ namespace gpu {
 
 #if defined(NVPRORES_CUDA_EMU)
 #define PR_LAUNCH(kernel, grid, stream, ...)                                                  \
-    cuda_emu::launch(grid, dim3(kThreads), [&] { kernel(__VA_ARGS__); })
+    cuda_emu::launch(grid, dim3(kThreads), stream, [=] { kernel(__VA_ARGS__); })
 #else
 #define PR_LAUNCH(kernel, grid, stream, ...)                                                  \
     kernel<<<grid, kThreads, 0, stream>>>(__VA_ARGS__)
@@ -371,6 +372,25 @@ __global__ void k_encode(EncParams P)
     if (bw.over || bw.pos != (uint32_t)pb[p]) atomicOr(&P.result[2], 1u);
 }
 
+// Copies the coded frame (result[0] bytes) to dst, unless coding failed or
+// the frame does not fit src_cap (it was not coded) or dst_cap. The size is
+// only known on the device; reading it here saves a host round trip before
+// a sized copy. dst may be device memory or mapped page-locked host memory.
+__global__ void k_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_t dst_cap,
+                           const uint32_t* result)
+{
+    const uint64_t n = result[0];
+    if (result[1] || n > src_cap || n > dst_cap) return;
+    const uint64_t i = (uint64_t)thread_index() * 16;
+    if (i >= n) return;
+    if (i + 16 <= n && aligned16(dst) && aligned16(src)) {
+        store16(dst + i, load16(src + i));
+    } else {
+        const uint64_t end = i + 16 < n ? i + 16 : n;
+        for (uint64_t k = i; k < end; k++) dst[k] = pr_ldg(src + k);
+    }
+}
+
 // ------------------------------------------------------------- decoder
 
 __device__ __forceinline__ int dec_bpm(const DecParams& P, int p)
@@ -547,6 +567,13 @@ void launch_layout(const EncParams& p, cudaStream_t stream)
 void launch_encode(const EncParams& p, cudaStream_t stream)
 {
     PR_LAUNCH(k_encode, pr_grid(p.g.total_slices, (unsigned)p.g.num_planes), stream, p);
+}
+
+void launch_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_t dst_cap,
+                     const uint32_t* result, cudaStream_t stream)
+{
+    PR_LAUNCH(k_copy_out, pr_grid((long long)((src_cap + 15) / 16)), stream, src, src_cap, dst,
+              dst_cap, result);
 }
 
 void launch_decode_entropy(const DecParams& p, cudaStream_t stream)

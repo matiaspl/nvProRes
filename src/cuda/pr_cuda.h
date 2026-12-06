@@ -86,6 +86,10 @@ void launch_trellis(const EncParams& p, cudaStream_t stream);
 void launch_slice_sizes(const EncParams& p, cudaStream_t stream);
 void launch_layout(const EncParams& p, cudaStream_t stream);
 void launch_encode(const EncParams& p, cudaStream_t stream);
+// Copies result[0] bytes from src to dst when result[1] == 0 and the frame
+// fits both capacities.
+void launch_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_t dst_cap,
+                     const uint32_t* result, cudaStream_t stream);
 
 void launch_decode_entropy(const DecParams& p, cudaStream_t stream);
 void launch_decode_idct(const DecParams& p, cudaStream_t stream);
