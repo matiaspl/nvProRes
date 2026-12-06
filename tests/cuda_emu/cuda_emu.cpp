@@ -398,6 +398,12 @@ cudaError_t cudaDeviceSynchronize()
     return cudaSuccess;
 }
 
+cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr, int)
+{
+    *value = 2;   // a small device, so grid-stride loops take several turns
+    return cudaSuccess;
+}
+
 cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned)
 {
     *e = new cuda_emu_event();

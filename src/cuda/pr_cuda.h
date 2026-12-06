@@ -5,9 +5,11 @@
  *
  * Every kernel is written thread-independent: no shared memory, no barriers,
  * no warp intrinsics. Work is cut so each thread owns one output (a sample
- * unit, an 8x8 block, a slice/quantiser estimate, a slice plane, a trellis
- * row). That keeps every thread's arithmetic identical to the CPU reference
- * and lets tests/cuda_emu run the very same kernels on the CPU.
+ * unit, an 8x8 block, a slice/plane/quantiser estimate, a slice plane, a
+ * trellis node). Global atomics only collect error flags and append to the
+ * overquant work list, whose order does not affect any result. That keeps
+ * every thread's arithmetic identical to the CPU reference and lets
+ * tests/cuda_emu run the very same kernels on the CPU.
  */
 #pragma once
 
@@ -27,6 +29,15 @@ namespace gpu {
 // Device tables: scan, luma matrix, chroma matrix (64 bytes each).
 enum { TAB_SCAN = 0, TAB_LUMA = 64, TAB_CHROMA = 128, TAB_BYTES = 192 };
 
+// Rate-estimation scratch: bits and error of every (slice, plane) at up to
+// QEST_SLOTS quantisers at once (the profile's range, or one overquant pass,
+// at most q = max_quant + 1 .. 128).
+#ifndef OVERQUANT_PASS
+#define OVERQUANT_PASS 16
+#endif
+enum { QEST_SLOTS = 128 };
+static_assert(TRELLIS_WIDTH - 1 <= QEST_SLOTS && OVERQUANT_PASS <= QEST_SLOTS, "QEST_SLOTS");
+
 struct EncParams {
     EncGeom g;
     const uint8_t* tables;
@@ -34,6 +45,11 @@ struct EncParams {
     Planes16 planes;
     int16_t* coeff[3];
     SliceEst* est;
+    int* qest;               // QEST_SLOTS x 2 ints per (slice, plane)
+    int* work;               // overquant work list: si * QEST_SLOTS + j per item
+    int* work_count;         // items in the list, per pass (2)
+    int work_blocks;         // blocks per plane for grid-stride kernels
+    int* qall;               // per slice: no quantiser of the current pass can fit
     int* alpha_est;
     TrellisNode* nodes;
     int* slot;

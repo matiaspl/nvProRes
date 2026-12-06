@@ -28,9 +28,13 @@ for every test:
    integer FDCT (jfdctint) ......... k_fdct         thread / 8x8 block
         |
    rate control
-     estimate every quantiser ...... k_est_q        thread / (slice, q)
-     overquant search .............. k_overquant    thread / slice
-     per-row trellis ............... k_trellis      thread / MB row
+     estimate the profile's
+     quantisers .................... k_est_planes   thread / (slice, plane, q)
+     overquant search: bounds,
+     work list, estimates .......... k_oq_bound,    thread / (slice, q),
+                                     k_est_work     (item, plane)
+     per-row trellis ............... k_trellis_step thread / (MB row, q),
+                                                    one launch per slice column
         |
    layout: exact slice sizes ....... k_slice_sizes  thread / slice
      sums per MB row ............... k_row_sizes    thread / MB row
@@ -92,21 +96,25 @@ new GPU or toolchain, run `tools/gpu_bench.sh`.
 
 Point-in-time measurements, each tied to a commit and a machine:
 
-- [2026-12-06, RTX 4000 Ada, FFmpeg 9.1](docs/benchmarks/2026-12-06-rtx4000ada.md)
+- [2026-12-06, RTX 4000 Ada, FFmpeg 9.1](docs/benchmarks/2026-12-06-rtx4000ada.md):
+  the first GPU run
+- [2026-12-06, RTX 4000 Ada, GPU rate control](docs/benchmarks/2026-12-06-rtx4000ada-rate-control.md):
+  the same machine after the rate-control rework
 
-Summary of that run, through FFmpeg 9.1 on 4 vCPUs, packets byte-identical
-to `prores_ks` in every case:
+Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
+byte-identical to `prores_ks` in every case:
 
 | Clean `testsrc2` source | Encode: `prores_ks` / CUDA | Decode: `prores` SIMD / CUDA |
 | --- | ---: | ---: |
-| 1080p HQ | 15.8 / 16.2 fps | 453 / 411 fps |
-| 2160p HQ | 4.1 / 13.9 fps | 111 / 126 fps |
-| 2160p 4444 + alpha | 3.6 / 19.8 fps | 51 / 51 fps |
+| 1080p HQ | 15.7 / 153 fps | 449 / 412 fps |
+| 2160p HQ | 4.1 / 55.5 fps | 105 / 124 fps |
+| 2160p 4444 + alpha | 3.7 / 18.9 fps | 52 / 51 fps |
 
-On heavily noisy sources CUDA encodes 4.7-20x faster than `prores_ks`. Both
-are much slower there, because noise sends most slices into the overquant
-search. Through the C API with page-locked memory, the CUDA backend encodes
-2160p HQ at 52 fps and decodes it at 284 fps.
+On heavily noisy sources, which send most slices into the overquant search,
+`prores_ks` drops to 0.26-1.1 fps at 1080p and 2160p HQ and Proxy, while CUDA
+encodes at 58-156 fps (125-224x). The 4444 + alpha cases are limited by host
+copies of their large frames, not the GPU. Through the C API with page-locked
+memory, the CUDA backend encodes 1080p HQ at 308 fps and 2160p HQ at 157 fps.
 
 ## Build
 
@@ -312,14 +320,49 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   coded again. Host transfers of ordinary (pageable) memory go through
   page-locked staging in bands, so the CPU copy of one band overlaps the
   DMA of the next.
+- **Rate control, measured on hardware.** `prores_ks` walks the quantisers
+  above the profile's range (overquant) one by one until a slice fits its
+  budget, and when none fits it stops at 128. Profiled on an RTX 4000 Ada,
+  that serial walk was 95-98% of GPU encode time, even on clean `testsrc2`,
+  where a few slices take it. The GPU now reproduces the walk's result
+  (the lowest quantiser that fits, or 128 with the values of 127 and 128)
+  without walking:
+  - every (slice, plane, quantiser) estimate is its own thread;
+  - a lower bound rules quantisers out without estimating them: the exact
+    DC bits plus 3 bits per nonzero AC coefficient (run code, level code
+    and sign take at least a bit each). A coefficient is nonzero exactly
+    when its magnitude reaches the quantiser, so the bound needs no
+    division. Nonzero counts only fall as the quantiser grows, so one bound
+    at the top of a pass can rule out the whole pass;
+  - the quantisers that survive go to a work list, so warps run only real
+    estimates;
+  - two passes, the first 16 quantisers and then the rest, so slices that
+    fit early skip most of the work while each frame pays the latency of a
+    serial estimate only twice.
+  `prores_tests` checks the bounds against the estimates, and the
+  `noise_*` cases of `prores_gpu_tests verify` drive slices all the way to
+  128.
+- **Coefficients in scan order on the GPU.** The coder walks one
+  coefficient position across every block of a slice, so the GPU stores a
+  slice's coefficients position-major (`ScanMajor` in `pr_core.h`) and
+  reads 8 blocks with one 16-byte load. The CPU keeps FFmpeg's block order;
+  `prores_tests` checks that both layouts give identical estimates and
+  bitstreams. Codebook lookups are packed constants: a `switch` becomes a
+  table in global memory on the GPU, one dependent load per coefficient.
+- **Trellis by columns.** The per-row quantiser trellis depends only on the
+  previous slice column, so it runs as one launch per column with a thread
+  per (row, quantiser) instead of one thread per row.
 - **CUDA graphs.** The fixed part of each frame is recorded once as a CUDA
   graph and replayed. For the encoder that is FDCT through entropy coding;
   for the decoder it is clearing, tables, entropy decoding, IDCT, alpha and
   packing into the staging image. A change of parameters or buffers
   records it again. Set `NVPRORES_CUDA_GRAPHS=0` to launch kernels directly.
-- **Known performance limits**, the obvious targets once profiled on
-  hardware:
-  - rate estimation runs a full slice per thread for each quantiser;
+- **Known performance limits**, from the hardware profile:
+  - entropy coding (`k_encode`) is one thread per slice plane, about
+    1.5 ms of a 1080p frame and now the largest kernel;
+  - a plane estimate is a serial walk over about 2,000 coefficients
+    (roughly 0.35 ms on the RTX 4000 Ada), and each rate-control pass waits
+    for its slowest one;
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane;
   - one frame at a time: each call waits for its frame, so the transfers
