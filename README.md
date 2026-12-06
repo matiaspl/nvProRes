@@ -60,7 +60,7 @@ for every test:
 | Host or CUDA device memory for images and packets | done (packets in device memory for encode only) |
 | FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
 | CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
-| Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames) | written, not yet run on a GPU |
+| Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames incl. 4444 + alpha) | done, verified on an RTX 4000 Ada |
 
 ### What has been verified, and how
 
@@ -84,6 +84,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   the first GPU run
 - [2026-12-06, RTX 4000 Ada, GPU rate control](docs/benchmarks/2026-12-06-rtx4000ada-rate-control.md):
   the same machine after the rate-control rework
+- [2026-12-06, RTX 4000 Ada, frames in flight](docs/benchmarks/2026-12-06-rtx4000ada-frames-in-flight.md):
+  encoder frames in flight, threaded staging, CUDA frames (4444 + alpha
+  included). Library encode 1.9-2.6x faster; through FFmpeg, 1080p HQ
+  reaches 187-210 fps from host frames and 243 fps from CUDA frames
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -277,13 +281,15 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
-On FFmpeg 9.1, `test_wrapper.sh` passed all 10 original cases on both
-backends (the cases for frames in flight, a field-order switch and CUDA
-frames are new and have not run yet):
+On FFmpeg 9.1, `test_wrapper.sh` passes all 17 cases (2026-12-06, RTX 4000
+Ada), on both backends where they apply:
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix
 - decoded samples, pixel format and colour tags matching `prores -cpuflags 0`
+- 30 frames and one frame in flight, a field-order switch mid-stream
+- CUDA frames: p210 4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
+  alpha (cuda backend)
 
 `apply.sh` also applies to FFmpeg master (December 2026).
 

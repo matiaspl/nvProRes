@@ -6,9 +6,10 @@ written from reading the code before any GPU was available. This revision
 RTX 4000 Ada turned up
 ([first run](benchmarks/2026-12-06-rtx4000ada.md),
 [rate control](benchmarks/2026-12-06-rtx4000ada-rate-control.md)).
-Item numbers are the original's. Updated again for items 18-20 (branch
-`cuda-async-encode`, not yet run on a GPU) and the removal of the CUDA
-emulator.
+Item numbers are the original's. Updated again for items 18-20 on the
+encoder (branch `cuda-async-encode`,
+[measured](benchmarks/2026-12-06-rtx4000ada-frames-in-flight.md)) and the
+removal of the CUDA emulator.
 
 The ground rule is unchanged: packets stay byte-identical to FFmpeg 9.1's
 `prores_ks` and decoded samples identical to its C decoder. That rules out
@@ -103,14 +104,19 @@ wrapper test).
 16. [x] **One synchronisation per frame**: device-side size, copy kernel;
     regrow-and-recode only when the packet buffer is too small.
 17. [x] **CUDA graphs** for the fixed part of each frame.
-18. [~] **Several frames in flight**, encoder: written, not yet measured.
+18. [~] **Several frames in flight**: done for the encoder. Library encode
+    with 3 frames in flight is 1.9-2.6x one at a time (1080p HQ 704-723 fps,
+    2160p HQ 288-298, 2160p 4444 + alpha 157-251).
     `nvprores_encode_submit` / `_retrieve` / `_pending` and
     `queue_depth` (1-8). The CUDA encoder has one slot per frame in flight
     (stream, graph, scratch, planes, packet and staging buffers; tables
     shared); slots are made on first use. Regrow-and-recode moved into
-    retrieve. The FFmpeg encoder uses `receive_packet` with
-    `-frames_in_flight` (default 3) and copies each packet once instead of
-    twice. Decoder: not started (its planes persist between frames for
+    retrieve. Streams are non-blocking, so FFmpeg's legacy-stream uploads
+    cannot collide with graph capture. The FFmpeg encoder uses
+    `receive_packet` with `-frames_in_flight` (default 3) and copies each
+    packet once instead of twice; through FFmpeg the gain is up to +30% at
+    1080p and nothing at 2160p, where FFmpeg's own input path sets the pace
+    (see item 30). Decoder: not started (its planes persist between frames for
     damaged slices, and its host-side layout is per decoder, so slots need
     their own design).
 
@@ -119,23 +125,27 @@ wrapper test).
 Host and FFmpeg wrapper:
 
 19. [~] **FFmpeg wrapper memory.** The encoder takes `AV_PIX_FMT_CUDA` frames
-    (hwupload, NVDEC) from device memory; they must be in the primary
-    context, and the encoder waits on their stream on the GPU
-    (`nvprores_encoder_set_input_stream`). Not done, on purpose:
+    (hwupload, NVDEC) from device memory, 4444 + alpha included
+    (yuva444p10); they must be in the primary context (`hwupload` with
+    `-filter_hw_device`, not `hwupload_cuda`), and the encoder waits on
+    their stream on the GPU (`nvprores_encoder_set_input_stream`). 1080p
+    with CUDA frames: 243-255 fps, upload included. Not done, on purpose:
     `cudaHostRegister` on the encoder's input frames. Upstream pools own
     those buffers and free them without telling the encoder, so it cannot
     unregister them in time; item 20 covers pageable input instead. Still
     open: a custom `get_buffer2` in the decoder (with the decoder round).
-20. [~] **Multi-threaded staging copies.** Written, not yet measured: each
-    band of the copy into page-locked staging is split across a thread pool
+20. [~] **Multi-threaded staging copies.** Done for the encoder: each band
+    of the copy into page-locked staging is split across a thread pool
     (`threads`, 0 = up to 8), still overlapping the DMA of the previous
-    band. Encoder only; the decoder's download copy is still one thread.
-    Baseline: pageable 2160p 77 fps vs 157 page-locked (100 fps in another
-    run).
+    band. One-at-a-time 2160p pageable encode: 77 → 127 fps. The decoder's
+    download copy is still one thread.
 21. [ ] **Decode on clean sources** is level with FFmpeg's SIMD decoder and
     looks transfer-bound; profile it, then apply 18-20 to decode.
-22. [ ] **4444 + alpha at 2160p**: profile once 18-20 are in; alpha coding
-    has not been looked at.
+22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
+    157 fps (pageable) to 251 fps (page-locked) with 3 frames in flight;
+    through FFmpeg it runs at 20-25 fps, the same as FFmpeg reading and
+    passing the raw frames with no encode at all. Profiling the alpha
+    kernels can wait until a source delivers frames faster than that.
 
 Benchmarking and tooling:
 
@@ -152,11 +162,18 @@ Benchmarking and tooling:
 29. [ ] Native Windows build (raised in the original session): MSVC lacks
     `__builtin_clz`, `__builtin_popcount` and `__attribute__((visibility))`,
     and the parity scripts are bash. WSL2 works without changes.
+30. [ ] **FFmpeg's raw-frame floor.** On the 4-vCPU host FFmpeg needs about
+    40 ms per 2160p yuva444p10 frame (66 MB) just to read and pass it
+    (`-c:v wrapped_avframe`), so rawvideo benchmarks at 2160p measure FFmpeg,
+    not the encoder. `gpu_bench.sh` now prints that floor per case. Use
+    longer cases, a source closer to real use, or the library bench to
+    judge the encoder.
 
 ## Suggested order
 
-1. Item 18 with 19-20 on the encoder: written; run `gpu_bench.sh` and
-   record the numbers.
-2. Item 8 (with 13) on the encoder, verified on the GPU.
+1. Done: items 18-20 on the encoder (2026-12-06).
+2. Item 8 (with 13) on the encoder, verified on the GPU. Through FFmpeg the
+   encoder is host-bound at 2160p, so this pays off in the library API and
+   with CUDA frames first.
 3. Profile the decoder, then 11-12 and 21.
 4. Tooling items 23-25 in between; they are small.

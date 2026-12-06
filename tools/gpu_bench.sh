@@ -201,6 +201,7 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say ""
     say "-- $name: $size $pix, $frames frames, $opts, source: testsrc2${noise:+ + $noise}"
     say "   encode (raw frames in RAM -> packets, null output)"
+    say "     FFmpeg alone (no encode)   $(timeit "$frames" $in -c:v wrapped_avframe -f null -)  (reading and passing the frames)"
     say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
