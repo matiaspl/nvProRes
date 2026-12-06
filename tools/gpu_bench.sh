@@ -151,6 +151,9 @@ check() {   # check NAME cmd...
 if [ -n "${GPU_BENCH_SKIP_CHECKS:-}" ]; then say "skipped (GPU_BENCH_SKIP_CHECKS)"; else
 check ctest env FFMPEG="$ff" ctest --test-dir "$build" --output-on-failure
 check gpu_verify "$build/prores_gpu_tests" verify
+check gpu_verify_nographs env NVPRORES_CUDA_GRAPHS=0 "$build/prores_gpu_tests" verify --quick
+# a tiny starting packet buffer: every encoder regrows and recodes
+check gpu_verify_regrow env NVPRORES_CUDA_PACKET_BYTES=4096 "$build/prores_gpu_tests" verify --quick
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
 fi

@@ -8,16 +8,11 @@
  * unit, an 8x8 block, a slice/plane/quantiser estimate, a slice plane, a
  * trellis node). Global atomics only collect error flags and append to the
  * overquant work list, whose order does not affect any result. That keeps
- * every thread's arithmetic identical to the CPU reference and lets
- * tests/cuda_emu run the very same kernels on the CPU.
+ * every thread's arithmetic identical to the CPU reference.
  */
 #pragma once
 
-#if defined(NVPRORES_CUDA_EMU)
-#include "cuda_emu.h"
-#else
 #include <cuda_runtime.h>
-#endif
 
 #include "pr_formats.h"
 #include "pr_layout.h"
@@ -84,7 +79,7 @@ struct DecParams {
     int* errors;
 };
 
-// Launchers. All are asynchronous on `stream` (synchronous under emulation).
+// Launchers. All are asynchronous on `stream`.
 // Device buffer sizes the layout pass needs.
 PR_HD int layout_rows(const EncGeom& g) { return g.ppf * g.mb_height; }
 

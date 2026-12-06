@@ -38,18 +38,12 @@
  */
 #include "pr_cuda.h"
 
-#include <cstring>
 
 namespace nvpr {
 namespace gpu {
 
-#if defined(NVPRORES_CUDA_EMU)
-#define PR_LAUNCH(kernel, grid, stream, ...)                                                  \
-    cuda_emu::launch(grid, dim3(kThreads), stream, [=] { kernel(__VA_ARGS__); })
-#else
 #define PR_LAUNCH(kernel, grid, stream, ...)                                                  \
     kernel<<<grid, kThreads, 0, stream>>>(__VA_ARGS__)
-#endif
 
 namespace {
 
@@ -76,22 +70,12 @@ __device__ __forceinline__ bool aligned16(const void* p) { return ((uintptr_t)p 
 
 __device__ __forceinline__ uint4 load16(const void* p)
 {
-#if defined(NVPRORES_CUDA_EMU)
-    uint4 v;
-    std::memcpy(&v, p, 16);
-    return v;
-#else
     return __ldg((const uint4*)p);
-#endif
 }
 
 __device__ __forceinline__ void store16(void* p, uint4 v)
 {
-#if defined(NVPRORES_CUDA_EMU)
-    std::memcpy(p, &v, 16);
-#else
     *(uint4*)p = v;
-#endif
 }
 
 __device__ __forceinline__ void unpack8(uint4 v, int16_t* d)

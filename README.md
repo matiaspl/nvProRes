@@ -69,28 +69,10 @@ every case, FFmpeg parity through the CUDA backend 25 of 25, and
 `ffmpeg/test_wrapper.sh` 10 of 10 on both backends. Details and speed are in
 [Performance](#performance).
 
-Before that run, the CUDA backend was checked without a GPU in three ways:
-
-1. The first version compiled with nvcc 13.5 and with clang 18 for sm_75,
-   sm_86 and sm_89, with no register spills on sm_86. Since the performance
-   changes (vector block I/O, parallel layout, pinned staging, CUDA graphs),
-   the kernels have only been compiled for sm_86 by clang 18 against
-   stand-in CUDA headers. The host backend has not been compiled against a
-   real toolkit yet.
-2. The kernels run on the CPU through `tests/cuda_emu`, a small emulation of
-   the CUDA runtime. They are the same `.cu` file, compiled as C++, launched
-   grid by grid. Streams are asynchronous as on hardware: queued work runs
-   only when the host synchronises, so a missing wait shows up as wrong
-   output. Page-locked memory, events and graph capture are emulated too.
-3. Under the emulator, `prores_emu_tests verify` passes 17 cases (Proxy to
-   4444 XQ, alpha, interlacing, all input formats, 1x1 to 3840x2160, damaged
-   streams, device-memory and page-locked-memory paths) with packets and samples identical to the
-   CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 25
-   of 25 cases against FFmpeg 9.1, and so does the FFmpeg wrapper's test
-   (`ffmpeg/test_wrapper.sh`) with `-backend cuda`.
-
-The emulator checks the logic, not GPU timing or memory behaviour. To check a
-new GPU or toolchain, run `tools/gpu_bench.sh`.
+CUDA code is verified on a GPU only: run `tools/gpu_bench.sh` on the GPU
+host to check a change, a new GPU or a new toolchain. (A CPU emulation of the
+CUDA runtime was used before a GPU was available; it was removed once one
+was.)
 
 ### Performance
 
@@ -148,7 +130,6 @@ Options:
 | `NVPRORES_CUDA_ARCH` | `75;86;89` | GPU architectures |
 | `NVPRORES_CUDA_CLANG` / `NVPRORES_CUDA_PATH` | OFF | compile `.cu` with clang++ against this toolkit |
 | `NVPRORES_WITH_TESTS` | ON | tests and `prorescli` |
-| `NVPRORES_CUDA_EMULATION` | ON | also build the CUDA backend on the CPU emulator (tests) |
 
 ## API
 
@@ -257,10 +238,8 @@ On FFmpeg 9.1, `test_wrapper.sh` passes all 10 cases on both backends:
 | Test | What it checks |
 | --- | --- |
 | `prores_tests` | API, parameter validation, round-trip quality for every profile, alpha, interlacing, format equivalence (the same picture via P210, V210 and 12-bit input gives the same stream), fixed-qscale headers, thread-count independence, damaged and truncated packets |
-| `prores_emu_tests verify --quick` | CUDA backend on the CPU emulator against the CPU backend: packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams |
-| `prores_gpu_tests verify` / `bench` | the same on a real GPU (exits 77 without one), and throughput |
+| `prores_gpu_tests verify` / `bench` | CUDA backend against the CPU backend on a real GPU (exits 77 without one): packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams; and throughput |
 | `ffmpeg_parity` | 25 cases against FFmpeg: encode byte-identical to `prores_ks`, decode identical to `prores`, and FFmpeg decodes our `.mov` identically |
-| `ffmpeg_parity_cuda_emu` | the same through the emulated CUDA backend |
 
 `tests/ffmpeg_parity.sh` uses `$FFMPEG` (default: `ffmpeg` in `PATH`).
 
@@ -301,7 +280,7 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   packet, with no compaction pass and no second write.
 - **Thread-independent kernels.** No kernel uses shared memory, barriers or
   warp intrinsics. Each thread owns one output, so its arithmetic is exactly
-  the CPU's, and the emulator can run the kernels unchanged. This favours
+  the CPU's. This favours
   correctness over peak speed.
 - **Cheap paths inside the per-thread model.** Quantiser division is a
   multiply by an exact 32-bit reciprocal (`QDiv` in `pr_core.h`, checked

@@ -1,3 +1,0 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// The CUDA kernels compiled as C++ for the CPU CUDA emulator.
-#include "pr_kernels.cu"

@@ -6,9 +6,9 @@
  *                                       packets (encode) and samples (decode)
  *   prores_gpu_tests bench [WxH] [frames]
  *
- * Built twice: against the real library (needs a CUDA device) and against the
- * CPU CUDA emulator (prores_emu_tests), where the CUDA backend's kernels run
- * on the CPU.
+ * Needs a CUDA device. tools/gpu_bench.sh also runs `verify` with
+ * NVPRORES_CUDA_GRAPHS=0 and with NVPRORES_CUDA_PACKET_BYTES=4096 (every
+ * encoder then takes the regrow-and-recode path on its first frame).
  */
 #include "nvprores.h"
 
@@ -19,12 +19,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
-#if defined(NVPRORES_TEST_EMU)
-namespace cuda_emu {
-long long graph_launches();
-}
-#endif
 
 namespace {
 
@@ -478,16 +472,6 @@ int verify(bool quick)
         run_case(c, quick ? 2 : 3);
     }
     damaged_streams();
-#if defined(NVPRORES_TEST_EMU)
-    {
-        const char* ge = std::getenv("NVPRORES_CUDA_GRAPHS");
-        const bool graphs = !(ge && ge[0] == '0');
-        long long gl = cuda_emu::graph_launches();
-        std::printf("graph launches: %lld\n", gl);
-        EXPECT(graphs ? gl > 0 : gl == 0, "graph launches %lld with graphs %s", gl,
-               graphs ? "on" : "off");
-    }
-#endif
     std::printf(g_fail ? "verify: %d failures\n" : "verify: all cases identical\n", g_fail);
     return g_fail ? 1 : 0;
 }
