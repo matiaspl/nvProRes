@@ -177,15 +177,16 @@ done
 
 # Same frames through FFmpeg's codecs and prores_cuda, in one binary.
 # Sources live in RAM; -benchmark gives wall time ("rtime").
-# glibc.malloc.hugetlb=1: FFmpeg's rawvideo demuxer allocates every frame
-# afresh, above glibc's mmap threshold at 2160p (66 MB for yuva444p10), and
-# faulting those pages in capped FFmpeg itself at ~25 fps there; with
-# transparent huge pages it reads 2160p 4444 at ~80 fps. It applies to
-# every row, FFmpeg's own codecs included. GPU_BENCH_HUGETLB=0 turns it off.
-if [ "${GPU_BENCH_HUGETLB:-1}" != 0 ]; then
+# GPU_BENCH_HUGETLB=1 runs FFmpeg with glibc.malloc.hugetlb=1. FFmpeg's
+# rawvideo demuxer allocates every frame afresh; at 2160p (33-66 MB, mmap'd
+# by glibc) faulting those pages in caps FFmpeg itself at ~22 fps for
+# yuva444p10, ~90 for yuv422p10, and transparent huge pages lift that to
+# ~75 and ~180. It is off by default: at 1080p the same setting cuts
+# hwupload from ~660 to ~245 fps (RTX 4000 Ada, 4 vCPUs).
+if [ "${GPU_BENCH_HUGETLB:-0}" != 0 ]; then
     export GLIBC_TUNABLES=glibc.malloc.hugetlb=1${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}
-    say "FFmpeg runs with GLIBC_TUNABLES=$GLIBC_TUNABLES (transparent huge pages for malloc)"
 fi
+say "FFmpeg runs with GLIBC_TUNABLES=${GLIBC_TUNABLES:-(unset)}"
 shm=/dev/shm/nvprores_bench
 [ -d /dev/shm ] || shm=$work/tmp
 mkdir -p "$shm"

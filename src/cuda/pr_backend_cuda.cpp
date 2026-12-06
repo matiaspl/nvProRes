@@ -495,6 +495,7 @@ public:
         if (!S) return last_slot_error_;
         cudaStream_t s = S->stream.get();
         TRY(start(*S, img, img_device));
+        if (!S->packet.ensure(packet_hint_)) return NVPRORES_ERR_OUT_OF_MEMORY;
 
         // Where the finished frame goes: the caller's device buffer, the
         // caller's page-locked host buffer, or our page-locked buffer.
@@ -524,7 +525,7 @@ public:
                 // Larger than the device packet buffer: grow it and code the
                 // frame again from the same transformed planes.
                 if (attempt) return NVPRORES_ERR_CUDA;
-                if (!S->packet.ensure((size_t)res[0] + res[0] / 4)) return NVPRORES_ERR_OUT_OF_MEMORY;
+                if (!S->packet.ensure(grow_hint(res[0]))) return NVPRORES_ERR_OUT_OF_MEMORY;
                 continue;
             }
             if (via_stage) std::memcpy(dst, S->host_packet.as<uint8_t>(), res[0]);
@@ -549,7 +550,10 @@ public:
         Slot* S = slot(i);
         if (!S) return last_slot_error_;
         TRY(start(*S, img, img_device));
-        if (!S->host_packet.ensure(S->packet.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
+        // A slot that has not yet seen a frame as large as another slot did
+        // grows now, rather than coding the frame twice in retrieve.
+        if (!S->packet.ensure(packet_hint_) || !S->host_packet.ensure(S->packet.size()))
+            return NVPRORES_ERR_OUT_OF_MEMORY;
         TRY(code(*S, S->host_packet.dev<uint8_t>(), S->host_packet.size()));
         CK(cudaEventRecord(S->done, S->stream.get()));
         queue_.push_back(i);
@@ -578,7 +582,7 @@ public:
                 // As in encode(): grow and code again from the planes, which
                 // are still in this slot.
                 if (attempt) return NVPRORES_ERR_CUDA;
-                if (!S.packet.ensure((size_t)res[0] + res[0] / 4) ||
+                if (!S.packet.ensure(grow_hint(res[0])) ||
                     !S.host_packet.ensure(S.packet.size()))
                     return NVPRORES_ERR_OUT_OF_MEMORY;
                 TRY(code(S, S.host_packet.dev<uint8_t>(), S.host_packet.size()));
@@ -751,6 +755,15 @@ private:
     std::deque<int> queue_;             // queued slots, oldest first
     int next_ = 0;                      // slot for the next submit
     cudaStream_t input_stream_ = nullptr;
+    // Packet buffer size every slot grows to before coding: the largest a
+    // slot had to grow to, so a run of large packets regrows (and codes
+    // twice) once per encoder, not once per slot.
+    size_t packet_hint_ = 0;
+    size_t grow_hint(uint32_t need)
+    {
+        packet_hint_ = std::max(packet_hint_, (size_t)need + need / 4);
+        return packet_hint_;
+    }
     ThreadPool pool_;                   // staging copies
 };
 
