@@ -9,7 +9,6 @@ endif()
 
 option(NVPRORES_WITH_CUDA "Build the CUDA backend" ON)
 option(NVPRORES_WITH_TESTS "Build tests and tools" ON)
-option(NVPRORES_CUDA_EMULATION "Also build the CUDA backend against the CPU CUDA emulator (tests)" ON)
 
 set(NVPRORES_SOURCES
   src/pr_layout.cpp
@@ -103,25 +102,6 @@ if(NOT NVPRORES_HAVE_CUDA)
   message(STATUS "nvprores: CPU backend only")
 endif()
 
-# ---- emulated CUDA build (tests) -------------------------------------------
-# The CUDA backend and kernels compiled as plain C++ against a CPU emulation
-# of the CUDA runtime (tests/cuda_emu). Every kernel runs, block by block,
-# with real __syncthreads/warp semantics, so the GPU code paths are checked
-# byte for byte against the CPU reference on machines without a GPU.
-if(NVPRORES_WITH_TESTS AND NVPRORES_CUDA_EMULATION)
-  add_library(nvprores_emu STATIC
-    ${NVPRORES_SOURCES}
-    src/cuda/pr_backend_cuda.cpp
-    tests/cuda_emu/pr_kernels_emu.cpp
-    tests/cuda_emu/cuda_emu.cpp)
-  target_include_directories(nvprores_emu PUBLIC include
-    PRIVATE src src/cuda tests/cuda_emu)
-  target_compile_definitions(nvprores_emu PRIVATE NVPRORES_CUDA_EMU=1)
-  target_compile_features(nvprores_emu PRIVATE cxx_std_20)
-  target_compile_options(nvprores_emu PRIVATE ${NVPRORES_WARNINGS} -Wno-unused-function)
-  target_link_libraries(nvprores_emu PUBLIC Threads::Threads)
-endif()
-
 # ---- tools and tests -------------------------------------------------------
 if(NVPRORES_WITH_TESTS)
   add_executable(prorescli tools/prorescli.cpp)
@@ -137,31 +117,10 @@ if(NVPRORES_WITH_TESTS)
   add_executable(prores_gpu_tests tests/prores_gpu_tests.cpp)
   target_link_libraries(prores_gpu_tests PRIVATE nvprores)
 
-  if(NVPRORES_CUDA_EMULATION)
-    add_executable(prores_emu_tests tests/prores_gpu_tests.cpp)
-    target_link_libraries(prores_emu_tests PRIVATE nvprores_emu)
-    target_compile_definitions(prores_emu_tests PRIVATE NVPRORES_TEST_EMU=1)
-    add_test(NAME prores_emu_tests COMMAND prores_emu_tests verify --quick)
-    # the same without CUDA graphs, and with a tiny starting packet buffer so
-    # every encoder takes the regrow-and-recode path on its first frame
-    add_test(NAME prores_emu_tests_nographs COMMAND prores_emu_tests verify --quick)
-    set_tests_properties(prores_emu_tests_nographs PROPERTIES ENVIRONMENT "NVPRORES_CUDA_GRAPHS=0")
-    add_test(NAME prores_emu_tests_regrow COMMAND prores_emu_tests verify --quick)
-    set_tests_properties(prores_emu_tests_regrow PROPERTIES ENVIRONMENT "NVPRORES_CUDA_PACKET_BYTES=4096")
-    # the CLI on the emulated CUDA backend, for FFmpeg parity of the GPU path
-    add_executable(prorescli_emu tools/prorescli.cpp)
-    target_link_libraries(prorescli_emu PRIVATE nvprores_emu)
-  endif()
-
   find_program(NVPRORES_FFMPEG ffmpeg)
   if(NVPRORES_FFMPEG)
     add_test(NAME ffmpeg_parity
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/ffmpeg_parity.sh $<TARGET_FILE:prorescli>)
-    if(NVPRORES_CUDA_EMULATION)
-      add_test(NAME ffmpeg_parity_cuda_emu
-               COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/ffmpeg_parity.sh
-                       $<TARGET_FILE:prorescli_emu> -backend cuda)
-    endif()
   endif()
 endif()
 

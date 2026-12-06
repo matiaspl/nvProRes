@@ -6,9 +6,12 @@
 #include "pr_backend.h"
 #include "pr_layout.h"
 
+#include <algorithm>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <new>
+#include <vector>
 
 using namespace nvpr;
 
@@ -16,7 +19,17 @@ struct NvProResEncoder {
     EncoderConfig cfg;
     int input_format = 0;
     int backend = NVPRORES_BACKEND_CPU;
+    int queue_depth = 1;
     std::unique_ptr<EncoderBackend> impl;
+    // Frames submitted and not yet retrieved, oldest first.
+    std::deque<void*> opaque;
+    // Backends without submit/retrieve: frames encoded during submit.
+    struct Done {
+        int err;
+        std::vector<uint8_t> packet;
+    };
+    std::deque<Done> done;
+    std::vector<uint8_t> retrieved;   // the packet last handed out
 };
 
 struct NvProResDecoder {
@@ -73,6 +86,7 @@ const char* nvprores_error_string(int err)
     case NVPRORES_ERR_CUDA: return "CUDA error";
     case NVPRORES_ERR_OUT_OF_MEMORY: return "out of memory";
     case NVPRORES_ERR_NOT_IMPLEMENTED: return "not implemented for this backend";
+    case NVPRORES_ERR_AGAIN: return "try again";
     default: return "unknown error";
     }
 }
@@ -157,6 +171,12 @@ int nvprores_host_alloc(int device, size_t bytes, void** ptr)
 
 void nvprores_host_free(void* ptr) { cuda_host_free(ptr); }
 
+int nvprores_device_of_pointer(const void* ptr, int* device)
+{
+    if (!ptr || !device) return NVPRORES_ERR_INVALID_PARAMETER;
+    return cuda_pointer_device(ptr, device);
+}
+
 int nvprores_device_copy(void* dst, const void* src, size_t bytes, int to_device)
 {
     if ((!dst || !src) && bytes) return NVPRORES_ERR_INVALID_PARAMETER;
@@ -179,6 +199,7 @@ void nvprores_encode_params_default(NvProResEncodeParams* p)
     p->color_matrix = 2;
     std::memcpy(p->vendor, "Lavc", 4);
     p->backend = NVPRORES_BACKEND_AUTO;
+    p->queue_depth = 1;
 }
 
 NvProResEncoder* nvprores_encoder_create(const NvProResEncodeParams* p, int input_format, int* err)
@@ -189,11 +210,12 @@ NvProResEncoder* nvprores_encoder_create(const NvProResEncodeParams* p, int inpu
     int e = build_encoder_config(*p, input_format, &enc->cfg);
     if (e) { set_err(err, e); return nullptr; }
     enc->input_format = input_format;
+    enc->queue_depth = std::min(std::max(p->queue_depth, 1), kMaxQueueDepth);
 
     int backend = p->backend;
     if (backend == NVPRORES_BACKEND_AUTO || backend == NVPRORES_BACKEND_CUDA) {
         int ce = 0;
-        enc->impl = create_cuda_encoder(enc->cfg, p->device, &ce);
+        enc->impl = create_cuda_encoder(enc->cfg, p->device, p->threads, enc->queue_depth, &ce);
         if (enc->impl) {
             enc->backend = NVPRORES_BACKEND_CUDA;
         } else if (backend == NVPRORES_BACKEND_CUDA) {
@@ -244,7 +266,7 @@ int nvprores_encode(NvProResEncoder* enc, const NvProResImage* img, uint8_t* dst
     if (bytes) *bytes = 0;
     int e = check_encode_input(enc, img);
     if (e) return e;
-    if (!dst || !bytes) return NVPRORES_ERR_INVALID_PARAMETER;
+    if (!dst || !bytes || !enc->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
     bool dev = img->memory == NVPRORES_MEMORY_DEVICE;
     if (dev && enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
     return enc->impl->encode(to_desc(img), dev, dst, capacity, false, bytes);
@@ -256,10 +278,82 @@ int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResImage* img, ui
     if (bytes) *bytes = 0;
     int e = check_encode_input(enc, img);
     if (e) return e;
-    if (!device_dst || !bytes) return NVPRORES_ERR_INVALID_PARAMETER;
+    if (!device_dst || !bytes || !enc->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
     if (enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
     return enc->impl->encode(to_desc(img), img->memory == NVPRORES_MEMORY_DEVICE, device_dst,
                              capacity, true, bytes);
+}
+
+int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream)
+{
+    if (!enc) return NVPRORES_ERR_INVALID_PARAMETER;
+    if (enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
+    return enc->impl->set_input_stream(stream);
+}
+
+int nvprores_encode_submit(NvProResEncoder* enc, const NvProResImage* img, void* opaque)
+{
+    int e = check_encode_input(enc, img);
+    if (e) return e;
+    bool dev = img->memory == NVPRORES_MEMORY_DEVICE;
+    if (dev && enc->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
+    if ((int)enc->opaque.size() >= enc->queue_depth) return NVPRORES_ERR_AGAIN;
+    try {
+        enc->opaque.push_back(opaque);   // reserve first: no throw after submit
+        if (enc->impl->supports_async()) {
+            e = enc->impl->submit(to_desc(img), dev);
+        } else {
+            NvProResEncoder::Done d;
+            d.packet.resize(max_frame_size(enc->cfg.g));
+            size_t bytes = 0;
+            d.err = enc->impl->encode(to_desc(img), dev, d.packet.data(), d.packet.size(), false,
+                                      &bytes);
+            d.packet.resize(d.err ? 0 : bytes);
+            enc->done.push_back(std::move(d));
+            e = NVPRORES_OK;
+        }
+    } catch (const std::bad_alloc&) {
+        e = NVPRORES_ERR_OUT_OF_MEMORY;
+    }
+    if (e) enc->opaque.pop_back();
+    return e;
+}
+
+int nvprores_encode_retrieve(NvProResEncoder* enc, int wait, NvProResPacket* out)
+{
+    if (!enc || !out) return NVPRORES_ERR_INVALID_PARAMETER;
+    out->data = nullptr;
+    out->size = 0;
+    out->opaque = nullptr;
+    if (enc->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
+    int e;
+    if (enc->impl->supports_async()) {
+        const uint8_t* data = nullptr;
+        size_t bytes = 0;
+        e = enc->impl->retrieve(wait != 0, &data, &bytes);
+        if (e == NVPRORES_ERR_AGAIN) return e;
+        if (!e) {
+            out->data = data;
+            out->size = bytes;
+        }
+    } else {
+        NvProResEncoder::Done& d = enc->done.front();
+        e = d.err;
+        enc->retrieved.swap(d.packet);
+        enc->done.pop_front();
+        if (!e) {
+            out->data = enc->retrieved.data();
+            out->size = enc->retrieved.size();
+        }
+    }
+    out->opaque = enc->opaque.front();
+    enc->opaque.pop_front();
+    return e;
+}
+
+int nvprores_encode_pending(const NvProResEncoder* enc)
+{
+    return enc ? (int)enc->opaque.size() : 0;
 }
 
 // ------------------------------------------------------------- decoder

@@ -60,37 +60,21 @@ for every test:
 | Host or CUDA device memory for images and packets | done (packets in device memory for encode only) |
 | FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
 | CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
+| Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames incl. 4444 + alpha) | done, verified on an RTX 4000 Ada |
 
 ### What has been verified, and how
 
-On real hardware (2026-12-06, RTX 4000 Ada, sm_89, CUDA 13.1 via clang 22):
-`ctest` 6 of 6, `prores_gpu_tests verify` identical to the CPU backend in
-every case, FFmpeg parity through the CUDA backend 25 of 25, and
-`ffmpeg/test_wrapper.sh` 10 of 10 on both backends. Details and speed are in
+On real hardware (2026-12-06, RTX 4000 Ada, sm_89, CUDA 13.1 via clang 22,
+before frames in flight and before the emulator was removed): `ctest` 6 of
+6, `prores_gpu_tests verify` identical to the CPU backend in every case,
+FFmpeg parity through the CUDA backend 25 of 25, and `ffmpeg/test_wrapper.sh`
+10 of 10 on both backends. Details and speed are in
 [Performance](#performance).
 
-Before that run, the CUDA backend was checked without a GPU in three ways:
-
-1. The first version compiled with nvcc 13.5 and with clang 18 for sm_75,
-   sm_86 and sm_89, with no register spills on sm_86. Since the performance
-   changes (vector block I/O, parallel layout, pinned staging, CUDA graphs),
-   the kernels have only been compiled for sm_86 by clang 18 against
-   stand-in CUDA headers. The host backend has not been compiled against a
-   real toolkit yet.
-2. The kernels run on the CPU through `tests/cuda_emu`, a small emulation of
-   the CUDA runtime. They are the same `.cu` file, compiled as C++, launched
-   grid by grid. Streams are asynchronous as on hardware: queued work runs
-   only when the host synchronises, so a missing wait shows up as wrong
-   output. Page-locked memory, events and graph capture are emulated too.
-3. Under the emulator, `prores_emu_tests verify` passes 17 cases (Proxy to
-   4444 XQ, alpha, interlacing, all input formats, 1x1 to 3840x2160, damaged
-   streams, device-memory and page-locked-memory paths) with packets and samples identical to the
-   CPU backend. The FFmpeg parity suite (`ffmpeg_parity_cuda_emu`) passes 25
-   of 25 cases against FFmpeg 9.1, and so does the FFmpeg wrapper's test
-   (`ffmpeg/test_wrapper.sh`) with `-backend cuda`.
-
-The emulator checks the logic, not GPU timing or memory behaviour. To check a
-new GPU or toolchain, run `tools/gpu_bench.sh`.
+CUDA code is verified on a GPU only: run `tools/gpu_bench.sh` on the GPU
+host to check a change, a new GPU or a new toolchain. (A CPU emulation of the
+CUDA runtime was used before a GPU was available; it was removed once one
+was.)
 
 ### Performance
 
@@ -100,6 +84,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   the first GPU run
 - [2026-12-06, RTX 4000 Ada, GPU rate control](docs/benchmarks/2026-12-06-rtx4000ada-rate-control.md):
   the same machine after the rate-control rework
+- [2026-12-06, RTX 4000 Ada, frames in flight](docs/benchmarks/2026-12-06-rtx4000ada-frames-in-flight.md):
+  encoder frames in flight, threaded staging, CUDA frames (4444 + alpha
+  included). Library encode 1.9-2.6x faster; through FFmpeg, 1080p HQ
+  reaches 187-210 fps from host frames and 243 fps from CUDA frames
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -148,7 +136,6 @@ Options:
 | `NVPRORES_CUDA_ARCH` | `75;86;89` | GPU architectures |
 | `NVPRORES_CUDA_CLANG` / `NVPRORES_CUDA_PATH` | OFF | compile `.cu` with clang++ against this toolkit |
 | `NVPRORES_WITH_TESTS` | ON | tests and `prorescli` |
-| `NVPRORES_CUDA_EMULATION` | ON | also build the CUDA backend on the CPU emulator (tests) |
 
 ## API
 
@@ -191,7 +178,39 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   memory still works, but costs an extra CPU copy through internal
   page-locked staging.
 
-Every call is synchronous: the packet or picture is complete when it returns.
+`nvprores_encode` and `nvprores_decode` are synchronous: the packet or
+picture is complete when they return. To keep several frames in flight, set
+`queue_depth` (1-8) and use the encoder's submit/retrieve calls:
+
+```c
+p.queue_depth = 3;
+NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &err);
+for (each frame) {
+    if (nvprores_encode_pending(enc) == 3) {              /* queue full */
+        NvProResPacket pk;
+        err = nvprores_encode_retrieve(enc, 1, &pk);      /* oldest frame, blocking */
+        write(pk.data, pk.size);                          /* valid until the next call */
+    }
+    err = nvprores_encode_submit(enc, &img, frame_ctx);   /* returns before the GPU is done */
+}
+while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
+```
+
+- Packets come back in submission order; `pk.opaque` is the value given to
+  submit. An image must stay valid until its packet is retrieved.
+- `retrieve` with `wait = 0` returns `NVPRORES_ERR_AGAIN` while the oldest
+  frame is not finished.
+- The CUDA backend overlaps the host copy of one frame with the GPU work of
+  the others. Each frame in flight has its own set of GPU and page-locked
+  buffers (made the first time it is needed), so memory grows with
+  `queue_depth`. The CPU backend encodes during submit.
+- Copies out of pageable host images run on `threads` CPU threads (0 = up
+  to 8).
+- For device images produced on another CUDA stream,
+  `nvprores_encoder_set_input_stream` makes the encoder wait for that
+  stream on the GPU. `nvprores_device_of_pointer` tells which device owns a
+  pointer.
+
 An encoder or decoder object must not be used from two threads at once.
 Separate objects are independent.
 
@@ -232,6 +251,24 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
 - Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+- The encoder keeps `-frames_in_flight` frames (default 3) in the library at
+  once, so its packets come out that many frames late (`AV_CODEC_CAP_DELAY`).
+- With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
+  frames, for example from `hwupload` or NVDEC, and encodes them where they
+  are. They must be in the primary CUDA context, so upload with `hwupload`
+  and `-filter_hw_device` (`hwupload_cuda` makes a context of its own, and
+  takes only a few formats). Name the upload format: `yuva444p10le` (4444
+  with alpha), `yuv444p10le`, or `p210le` for 10-bit 4:2:2 (FFmpeg may
+  otherwise pick yuv422p16, which the encoder does not take). p216 is
+  accepted too, but FFmpeg's conversion to it changes the 10-bit values,
+  so the packets need not match `prores_ks`.
+
+  ```sh
+  ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
+         -i in.mov -vf format=p210le,hwupload -c:v prores_cuda out.mov
+  ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
+         -i alpha.mov -vf format=yuva444p10le,hwupload -c:v prores_cuda -profile:v 4444 out.mov
+  ```
 - The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
   yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the
   same way for both encoders. The C API takes 12-bit, P210/P216, V210 and
@@ -244,11 +281,15 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
-On FFmpeg 9.1, `test_wrapper.sh` passes all 10 cases on both backends:
+On FFmpeg 9.1, `test_wrapper.sh` passes all 17 cases (2026-12-06, RTX 4000
+Ada), on both backends where they apply:
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix
 - decoded samples, pixel format and colour tags matching `prores -cpuflags 0`
+- 30 frames and one frame in flight, a field-order switch mid-stream
+- CUDA frames: p210 4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
+  alpha (cuda backend)
 
 `apply.sh` also applies to FFmpeg master (December 2026).
 
@@ -257,10 +298,8 @@ On FFmpeg 9.1, `test_wrapper.sh` passes all 10 cases on both backends:
 | Test | What it checks |
 | --- | --- |
 | `prores_tests` | API, parameter validation, round-trip quality for every profile, alpha, interlacing, format equivalence (the same picture via P210, V210 and 12-bit input gives the same stream), fixed-qscale headers, thread-count independence, damaged and truncated packets |
-| `prores_emu_tests verify --quick` | CUDA backend on the CPU emulator against the CPU backend: packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams |
-| `prores_gpu_tests verify` / `bench` | the same on a real GPU (exits 77 without one), and throughput |
+| `prores_gpu_tests verify` / `bench` | CUDA backend against the CPU backend on a real GPU (exits 77 without one): packets, decoded samples in five layouts and both precisions, device-memory paths, damaged streams; and throughput |
 | `ffmpeg_parity` | 25 cases against FFmpeg: encode byte-identical to `prores_ks`, decode identical to `prores`, and FFmpeg decodes our `.mov` identically |
-| `ffmpeg_parity_cuda_emu` | the same through the emulated CUDA backend |
 
 `tests/ffmpeg_parity.sh` uses `$FFMPEG` (default: `ffmpeg` in `PATH`).
 
@@ -301,7 +340,7 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   packet, with no compaction pass and no second write.
 - **Thread-independent kernels.** No kernel uses shared memory, barriers or
   warp intrinsics. Each thread owns one output, so its arithmetic is exactly
-  the CPU's, and the emulator can run the kernels unchanged. This favours
+  the CPU's. This favours
   correctness over peak speed.
 - **Cheap paths inside the per-thread model.** Quantiser division is a
   multiply by an exact 32-bit reciprocal (`QDiv` in `pr_core.h`, checked

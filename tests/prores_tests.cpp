@@ -510,6 +510,79 @@ void test_coder_paths()
     CHECK(upto_bad == 0, "bound_plane_upto over an estimate: %d", upto_bad);
 }
 
+// submit/retrieve on the CPU backend: same packets as nvprores_encode, in
+// order, with the queue rules of the header.
+void test_async()
+{
+    const int w = 96, h = 64, n = 5;
+    std::vector<Buf> src;
+    for (int i = 0; i < n; i++) {
+        src.emplace_back(NVPRORES_FMT_YUV422P10, w, h);
+        fill_planar(src.back(), 10, false, false, i);
+    }
+    NvProResEncodeParams p = params(w, h, NVPRORES_PROFILE_HQ);
+    std::vector<std::vector<uint8_t>> ref;
+    for (int i = 0; i < n; i++) {
+        int e = 0;
+        ref.push_back(encode(p, src[i].img, &e));
+        CHECK(e == 0, "sync encode %d: %d", i, e);
+    }
+    for (int depth : { 0, 1, 2, 3, 9 }) {
+        p.queue_depth = depth;
+        int e = 0;
+        NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+        CHECK(enc, "create depth %d: %d", depth, e);
+        if (!enc) continue;
+        const int d = depth < 1 ? 1 : depth > 8 ? 8 : depth;
+        NvProResPacket pk;
+        CHECK(nvprores_encode_retrieve(enc, 1, &pk) == NVPRORES_ERR_INVALID_PARAMETER, "retrieve empty");
+        int next = 0, got = 0;
+        while (got < n) {
+            // fill the queue, then check it is full
+            while (next < n && nvprores_encode_pending(enc) < d) {
+                e = nvprores_encode_submit(enc, &src[next].img, (void*)(intptr_t)(next + 1));
+                CHECK(e == 0, "submit %d: %d", next, e);
+                next++;
+            }
+            if (next < n) {
+                e = nvprores_encode_submit(enc, &src[next].img, nullptr);
+                CHECK(e == NVPRORES_ERR_AGAIN, "submit on a full queue: %d", e);
+                std::vector<uint8_t> tmp(nvprores_encoder_max_frame_size(enc));
+                size_t bytes = 0;
+                e = nvprores_encode(enc, &src[0].img, tmp.data(), tmp.size(), &bytes);
+                CHECK(e == NVPRORES_ERR_INVALID_PARAMETER, "sync encode while queued: %d", e);
+            }
+            e = nvprores_encode_retrieve(enc, got & 1, &pk);
+            if (e == NVPRORES_ERR_AGAIN) continue;
+            CHECK(e == 0, "retrieve %d: %d", got, e);
+            CHECK(pk.opaque == (void*)(intptr_t)(got + 1), "frame order at %d", got);
+            CHECK(pk.size == ref[got].size() && std::memcmp(pk.data, ref[got].data(), pk.size) == 0,
+                  "depth %d frame %d differs from nvprores_encode", depth, got);
+            got++;
+        }
+        CHECK(nvprores_encode_pending(enc) == 0, "pending after drain");
+        // sync encoding works again once drained
+        std::vector<uint8_t> tmp(nvprores_encoder_max_frame_size(enc));
+        size_t bytes = 0;
+        CHECK(nvprores_encode(enc, &src[1].img, tmp.data(), tmp.size(), &bytes) == 0 &&
+                  bytes == ref[1].size() && std::memcmp(tmp.data(), ref[1].data(), bytes) == 0,
+              "sync encode after async");
+        // destroy with frames still queued
+        nvprores_encode_submit(enc, &src[0].img, nullptr);
+        nvprores_encoder_destroy(enc);
+    }
+    // wrong-size image: rejected without queueing
+    p.queue_depth = 2;
+    int e = 0;
+    NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+    Buf small(NVPRORES_FMT_YUV422P10, w / 2, h);
+    CHECK(nvprores_encode_submit(enc, &small.img, nullptr) == NVPRORES_ERR_INVALID_PARAMETER &&
+              nvprores_encode_pending(enc) == 0,
+          "bad image queued");
+    nvprores_encoder_destroy(enc);
+    std::printf("async ok\n");
+}
+
 int main()
 {
     test_qdiv();
@@ -520,6 +593,7 @@ int main()
     test_packed_formats();
     test_controls();
     test_damage();
+    test_async();
     std::printf("%d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

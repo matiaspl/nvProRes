@@ -121,16 +121,24 @@ if [ ! -f "$ff_src/configure" ]; then
         die "cloning FFmpeg failed, see $logs/ffmpeg-clone.log"
 fi
 run ffmpeg-apply "$here/ffmpeg/apply.sh" "$ff_src" || die "apply.sh failed"
+# CUDA frames (hwupload) need nv-codec-headers (ffnvcodec.pc)
+ff_cuda= ff_cuda_filters=
+if pkg-config --exists ffnvcodec; then
+    ff_cuda="--enable-ffnvcodec --enable-cuda"
+    ff_cuda_filters=",hwupload,hwdownload"
+else
+    say "note: no ffnvcodec (nv-codec-headers): CUDA-frame cases are skipped"
+fi
 (
     cd "$ff_src" &&
-    PKG_CONFIG_PATH=$work/prefix/lib/pkgconfig ./configure --prefix="$work/ffprefix" \
+    PKG_CONFIG_PATH=$work/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH} ./configure --prefix="$work/ffprefix" \
         --disable-everything --disable-doc --disable-network --disable-autodetect \
-        --enable-libnvprores \
+        --enable-libnvprores $ff_cuda \
         --enable-encoder='prores_ks,prores_cuda,rawvideo,wrapped_avframe' \
         --enable-decoder='prores,prores_cuda,rawvideo,wrapped_avframe' \
         --enable-muxer='rawvideo,mov,null,framemd5' --enable-demuxer='rawvideo,mov' \
         --enable-protocol='file,pipe' \
-        --enable-filter='scale,format,null,testsrc2,noise,nullsink,copy,setfield,setparams,crop,pad' \
+        --enable-filter="scale,format,null,testsrc2,noise,nullsink,copy,setfield,setparams,crop,pad,concat$ff_cuda_filters" \
         --enable-indev=lavfi --enable-swscale --enable-ffmpeg --disable-ffplay --disable-ffprobe \
         --extra-ldflags="-Wl,-rpath,$work/prefix/lib -Wl,-rpath,$cudalib -Wl,-rpath,$cudalib/../lib64"
 ) > "$logs/ffmpeg-configure.log" 2>&1 || die "FFmpeg configure failed, see $logs/ffmpeg-configure.log"
@@ -151,6 +159,9 @@ check() {   # check NAME cmd...
 if [ -n "${GPU_BENCH_SKIP_CHECKS:-}" ]; then say "skipped (GPU_BENCH_SKIP_CHECKS)"; else
 check ctest env FFMPEG="$ff" ctest --test-dir "$build" --output-on-failure
 check gpu_verify "$build/prores_gpu_tests" verify
+check gpu_verify_nographs env NVPRORES_CUDA_GRAPHS=0 "$build/prores_gpu_tests" verify --quick
+# a tiny starting packet buffer: every encoder regrows and recodes
+check gpu_verify_regrow env NVPRORES_CUDA_PACKET_BYTES=4096 "$build/prores_gpu_tests" verify --quick
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
 fi
@@ -158,9 +169,10 @@ fi
 # ------------------------------------------------------------- 5. speed
 say ""
 say "== speed: library API (encode from / decode to host memory)"
-for size in 1920x1080 3840x2160; do
-    "$build/prores_gpu_tests" bench "$size" 60 > "$logs/bench-$size.log" 2>&1
-    sed 's/^/   /' "$logs/bench-$size.log" | tee -a "$report"
+for b in "1920x1080 60 yuv422p10" "3840x2160 60 yuv422p10" "3840x2160 30 yuva444p10"; do
+    set -- $b
+    "$build/prores_gpu_tests" bench "$1" "$2" "$3" > "$logs/bench-$1-$3.log" 2>&1
+    sed 's/^/   /' "$logs/bench-$1-$3.log" | tee -a "$report"
 done
 
 # Same frames through FFmpeg's codecs and prores_cuda, in one binary.
@@ -189,9 +201,18 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say ""
     say "-- $name: $size $pix, $frames frames, $opts, source: testsrc2${noise:+ + $noise}"
     say "   encode (raw frames in RAM -> packets, null output)"
+    say "     FFmpeg alone (no encode)   $(timeit "$frames" $in -c:v wrapped_avframe -f null -)  (reading and passing the frames)"
     say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
+    say "       ... -frames_in_flight 1  $(timeit "$frames" $in -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
+    if [ -n "$ff_cuda" ]; then
+        # 10-bit 4:2:2 goes up as p210 (exact); other formats as they are
+        local up=$pix
+        [ "$pix" = yuv422p10le ] && up=p210le
+        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=$up,hwupload"
+        say "     prores_cuda, CUDA frames   $(timeit "$frames" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
+    fi
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov"
     $ff -v error -y $in -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1

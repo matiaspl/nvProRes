@@ -51,7 +51,8 @@ enum {
     NVPRORES_ERR_NO_DEVICE = -7,
     NVPRORES_ERR_CUDA = -8,
     NVPRORES_ERR_OUT_OF_MEMORY = -9,
-    NVPRORES_ERR_NOT_IMPLEMENTED = -10
+    NVPRORES_ERR_NOT_IMPLEMENTED = -10,
+    NVPRORES_ERR_AGAIN = -11           /* queue full, or frame not finished yet */
 };
 
 /* Profiles, numbered like FFmpeg's prores_ks -profile option. */
@@ -145,8 +146,20 @@ typedef struct NvProResEncodeParams {
     char vendor[4];      /* default "Lavc" (as FFmpeg) */
     int backend;         /* NVPRORES_BACKEND_* */
     int device;          /* CUDA device ordinal */
-    int threads;         /* CPU worker threads, 0 = all cores */
+    int threads;         /* CPU worker threads, 0 = all cores. The CUDA backend
+                          * uses them for copies out of pageable host images
+                          * (0 = up to 8). */
+    int queue_depth;     /* frames in flight with nvprores_encode_submit, 1..8
+                          * (default 1). The CUDA backend holds one set of
+                          * frame buffers per frame in flight. */
 } NvProResEncodeParams;
+
+/* A finished frame from nvprores_encode_retrieve. */
+typedef struct NvProResPacket {
+    const uint8_t* data; /* library memory, valid until the next call on the encoder */
+    size_t size;
+    void* opaque;        /* as passed to nvprores_encode_submit */
+} NvProResPacket;
 
 /* Information from a frame header. */
 typedef struct NvProResFrameInfo {
@@ -197,6 +210,10 @@ NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, 
 NVPRORES_API int nvprores_host_alloc(int device, size_t bytes, void** ptr);
 NVPRORES_API void nvprores_host_free(void* ptr);
 
+/* The CUDA device ordinal that owns device memory `ptr`.
+ * NVPRORES_ERR_INVALID_PARAMETER if ptr is not CUDA device memory. */
+NVPRORES_API int nvprores_device_of_pointer(const void* ptr, int* device);
+
 /* ---------------------------------------------------------------- encoder */
 
 NVPRORES_API void nvprores_encode_params_default(NvProResEncodeParams* p);
@@ -221,6 +238,39 @@ NVPRORES_API int nvprores_encode(NvProResEncoder* enc, const NvProResImage* img,
 NVPRORES_API int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResImage* img,
                                            uint8_t* device_dst, size_t capacity,
                                            size_t* bytes);
+
+/* Device images produced on another CUDA stream (a cudaStream_t or CUstream
+ * of the encoder's device, in the device's primary context): every later
+ * frame waits on the GPU for the work queued on `stream` up to its encode or
+ * submit call, without blocking the host. NULL (the default) waits for the
+ * legacy default stream. Work on other streams must be finished by the
+ * caller. CUDA backend only. */
+NVPRORES_API int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream);
+
+/* Frames in flight. submit queues a frame and returns without waiting for
+ * the GPU; retrieve returns finished frames in submission order. The CUDA
+ * backend overlaps up to queue_depth frames (host copies, transfers and
+ * kernels); the CPU backend encodes during submit.
+ *
+ * - submit returns NVPRORES_ERR_AGAIN when queue_depth frames are queued;
+ *   retrieve one first. On any other error nothing was queued.
+ * - The image (host or device memory) must stay valid and unchanged until
+ *   its frame has been retrieved.
+ * - retrieve with wait = 0 returns NVPRORES_ERR_AGAIN while the oldest frame
+ *   is not finished; with wait != 0 it blocks. Any other return consumes the
+ *   frame: NVPRORES_OK fills *out, an error code is that frame's error (and
+ *   out->opaque is still set). With nothing queued it returns
+ *   NVPRORES_ERR_INVALID_PARAMETER.
+ * - out->data points into the encoder and stays valid until the next call
+ *   on this encoder (including submit).
+ * - nvprores_encode and nvprores_encode_to_device return
+ *   NVPRORES_ERR_INVALID_PARAMETER while frames are queued.
+ * - Destroying the encoder discards queued frames. */
+NVPRORES_API int nvprores_encode_submit(NvProResEncoder* enc, const NvProResImage* img,
+                                        void* opaque);
+NVPRORES_API int nvprores_encode_retrieve(NvProResEncoder* enc, int wait, NvProResPacket* out);
+/* Frames submitted and not yet retrieved. */
+NVPRORES_API int nvprores_encode_pending(const NvProResEncoder* enc);
 
 /* ---------------------------------------------------------------- decoder */
 
