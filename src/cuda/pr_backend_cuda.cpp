@@ -155,6 +155,7 @@ public:
         const size_t ns = (size_t)g.total_slices;
         const int cw = g.chroma_factor == 3 ? g.width : (g.width + 1) / 2;
         const int widths[4] = { g.width, cw, cw, g.width };
+        const size_t rows = (size_t)gpu::layout_rows(g);
 
         std::vector<SliceGeom> slices = build_slices(g);
         uint8_t tables[gpu::TAB_BYTES];
@@ -167,7 +168,9 @@ public:
                   nodes_.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) * TRELLIS_WIDTH *
                                 sizeof(TrellisNode)) &&
                   slot_.ensure(ns * sizeof(int)) && quant_.ensure(ns * sizeof(int)) &&
-                  size_.ensure(ns * sizeof(uint32_t)) && offset_.ensure(ns * sizeof(uint32_t)) &&
+                  size_.ensure(ns * sizeof(uint32_t)) &&
+                  row_size_.ensure(rows * sizeof(uint32_t)) &&
+                  row_start_.ensure(rows * sizeof(uint32_t)) &&
                   header_.ensure(sizeof(cfg_.frame_header)) && result_.ensure(4 * sizeof(uint32_t)) &&
                   // grown on demand: the layout pass knows the exact size
                   packet_.ensure(std::min(max_frame_size(g), (size_t)4 << 20));
@@ -175,7 +178,8 @@ public:
             ok = coeff_[p].ensure(ns * g.max_blocks[p] * 64 * sizeof(int16_t), true);
         for (int p = 0; ok && p < 4; p++) {
             if (p == 3 && !g.alpha_bits) break;
-            ok = planes_[p].ensure((size_t)widths[p] * g.height * sizeof(uint16_t), true);
+            ok = planes_[p].ensure((size_t)gpu::plane_stride(widths[p]) * g.height *
+                                   sizeof(uint16_t), true);
         }
         if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
         CK(cudaMemcpy(tables_.as<void>(), tables, sizeof(tables), cudaMemcpyHostToDevice));
@@ -191,7 +195,7 @@ public:
         P.slices = slices_.as<SliceGeom>();
         for (int p = 0; p < 4; p++) {
             P.planes.p[p] = planes_[p].as<uint16_t>();
-            P.planes.stride[p] = widths[p];
+            P.planes.stride[p] = gpu::plane_stride(widths[p]);
         }
         P.planes.cw = cw;
         for (int p = 0; p < 3; p++) P.coeff[p] = coeff_[p].as<int16_t>();
@@ -201,7 +205,8 @@ public:
         P.slot = slot_.as<int>();
         P.quant = quant_.as<int>();
         P.size = size_.as<uint32_t>();
-        P.offset = offset_.as<uint32_t>();
+        P.row_size = row_size_.as<uint32_t>();
+        P.row_start = row_start_.as<uint32_t>();
         P.frame_header = header_.as<uint8_t>();
         P.frame_header_len = cfg_.frame_header_len;
         P.result = result_.as<uint32_t>();
@@ -224,7 +229,7 @@ public:
             src = staging_.desc();
         }
         gpu::launch_unpack(src, P.planes, g.height, s);
-        for (int p = 0; p < 3; p++) gpu::launch_fdct(P, p, s);
+        gpu::launch_fdct(P, s);
         if (g.force_quant) {
             gpu::launch_force_sizes(P, s);
         } else {
@@ -239,6 +244,8 @@ public:
             P.dst = packet_.as<uint8_t>();
             P.capacity = packet_.size();
         }
+        CK(cudaMemsetAsync(P.result, 0, 4 * sizeof(uint32_t), s));
+        gpu::launch_slice_sizes(P, s);
         uint32_t res[3];
         for (int attempt = 0; attempt < 2; attempt++) {
             gpu::launch_layout(P, s);
@@ -270,8 +277,8 @@ private:
     int device_;
     Stream stream_;
     gpu::EncParams params_;
-    DevBuf tables_, slices_, est_, alpha_est_, nodes_, slot_, quant_, size_, offset_, header_,
-        result_, packet_;
+    DevBuf tables_, slices_, est_, alpha_est_, nodes_, slot_, quant_, size_, row_size_, row_start_,
+        header_, result_, packet_;
     DevBuf coeff_[3], planes_[4];
     StagingImage staging_;
 };
@@ -302,11 +309,19 @@ public:
         const bool alpha = lay.alpha_info != 0;
         const int widths[4] = { w, cw, cw, w };
         const size_t ns = lay.slices.size();
+        // Coefficient slots per slice hold the largest slice of the frame
+        // (macroblocks per slice are powers of two up to 8).
+        int max_mbs = 1;
+        for (const DecSlice& sl : lay.slices) max_mbs = std::max<int>(max_mbs, sl.mbs);
+        int coeff_shift[3];
+        for (int p = 0; p < 3; p++)
+            coeff_shift[p] = pr_log2((uint32_t)(max_mbs * ((p == 0 || lay.chroma_444) ? 4 : 2)));
 
         // Planes keep their contents between frames of the same geometry, as
         // the CPU decoder's do (visible only for damaged slices).
         for (int p = 0; p < 4; p++) {
-            size_t n = (p == 3 && !alpha) ? 0 : (size_t)widths[p] * h * sizeof(uint16_t);
+            size_t n = (p == 3 && !alpha) ? 0
+                                          : (size_t)gpu::plane_stride(widths[p]) * h * sizeof(uint16_t);
             if (n != plane_bytes_[p]) {
                 planes_[p].release();
                 if (n && !planes_[p].ensure(n, true)) return NVPRORES_ERR_OUT_OF_MEMORY;
@@ -328,6 +343,10 @@ public:
                            cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(tables_.as<void>(), tables, sizeof(tables), cudaMemcpyHostToDevice, s));
         CK(cudaMemsetAsync(errors_.as<void>(), 0, sizeof(int), s));
+        // The entropy decoder only writes non-zero coefficients.
+        for (int p = 0; p < 3; p++)
+            CK(cudaMemsetAsync(coeff_[p].as<void>(), 0,
+                               (ns << coeff_shift[p]) * 64 * sizeof(int16_t), s));
 
         gpu::DecParams P;
         std::memset(&P, 0, sizeof(P));
@@ -344,10 +363,13 @@ public:
         P.precision = prec;
         for (int p = 0; p < 4; p++) {
             P.planes.p[p] = planes_[p].as<uint16_t>();
-            P.planes.stride[p] = widths[p];
+            P.planes.stride[p] = gpu::plane_stride(widths[p]);
         }
         P.planes.cw = cw;
-        for (int p = 0; p < 3; p++) P.coeff[p] = coeff_[p].as<int16_t>();
+        for (int p = 0; p < 3; p++) {
+            P.coeff[p] = coeff_[p].as<int16_t>();
+            P.coeff_shift[p] = coeff_shift[p];
+        }
         P.qscale = qscale_.as<int>();
         P.status = status_.as<uint8_t>();
         P.errors = errors_.as<int>();
