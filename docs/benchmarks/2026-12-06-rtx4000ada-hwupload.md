@@ -2,7 +2,8 @@
 
 Follow-up to the [frames-in-flight run](2026-12-06-rtx4000ada-frames-in-flight.md):
 does `prores_cuda` fed with CUDA frames keep pace with FFmpeg's own
-`hwupload`? It does now, in every case but noisy 2160p 4444 + alpha.
+`hwupload`? After the fixes below, and packets handed over without a copy
+([last section](#packets-handed-over-a308f2e)), it does in every case.
 
 Two clean runs of `tools/gpu_bench.sh` from one commit (`f646625`), each in
 a fresh work directory with a fresh FFmpeg n9.1 clone; same machine and
@@ -96,3 +97,47 @@ frames 243-255 fps, 2160p HQ 63-64, 2160p 4444 + alpha 15-25.
   HQ 283-297, 2160p 4444 + alpha 137-224.
 - Single runs, as before; the 1080p hwupload spread over 5 repeated runs
   was 591-658 fps (CUDA frames) and 648-676 (upload alone).
+
+## Packets handed over (`a308f2e`)
+
+Plan item 31: `nvprores_encode_retrieve_buffer` gives the caller the
+page-locked buffer the GPU wrote the packet to, and the FFmpeg encoder wraps
+it in the `AVPacket` instead of copying it (it no longer declares
+`AV_CODEC_CAP_DR1`). Released buffers go back to a pool for later frames.
+Two clean runs from `a308f2e`, as above:
+[default](2026-12-06-rtx4000ada-zerocopy-report.txt),
+[`GPU_BENCH_HUGETLB=1`](2026-12-06-rtx4000ada-zerocopy-hugetlb-report.txt).
+All checks pass, including owned buffers held past the encoder's
+destruction in all three `verify` runs; every packet matches `prores_ks`.
+
+Library bench, 3 frames in flight, packets copied out / handed over:
+
+| Size, format | Pageable | Page-locked |
+| --- | ---: | ---: |
+| 1920x1080 yuv422p10 HQ | 686.9 / 706.7 | 680.9 / 726.5 |
+| 3840x2160 yuv422p10 HQ | 269.7 / 283.3 | 295.5 / 300.1 |
+| 3840x2160 yuva444p10 4444 | 141.8 / 172.9 | 239.1 / 243.3 |
+
+FFmpeg, CUDA frames against upload alone (fps):
+
+| Case | Upload alone | CUDA frames, `f646625` | CUDA frames, `a308f2e` |
+| --- | ---: | ---: | ---: |
+| 1080p HQ, noisy | 683.8 | 636.6 | 617.8 |
+| 1080p HQ, clean | 625.0 | 625.8 | 607.6 |
+| 2160p HQ, noisy ¹ | 152.3 | 135.9 | 135.1 |
+| 2160p HQ, clean ¹ | 151.7 | 141.5 | 147.6 |
+| 2160p 4444 + alpha, noisy ¹ | 72.8 | 39.5 | 56.1 |
+| 2160p 4444 + alpha, clean ¹ | 69.7 | 65.4 | 68.6 |
+
+¹ `GPU_BENCH_HUGETLB=1`; "Upload alone" is from the `a308f2e` run. The 1080p
+rows differ between runs by about as much as the 5-run spread measured
+earlier (591-658 fps), so no change there.
+
+The noisy 4444 + alpha case runs only 60 frames, and setting up 8 slots
+with 41 MB packet buffers still weighs on it. Over 300 frames
+(`-stream_loop 4`, 3 runs each, huge pages): upload alone 68.5-69.7 fps,
+CUDA frames 65.1-68.2 (was 50-53 before this change), and 65.7-67.7 with 3
+frames in flight.
+
+Host frames are unchanged: 262-275 fps at 1080p, 60-62 fps at 2160p HQ
+(79-83 with huge pages), still bound by the staging copy (plan item 32).

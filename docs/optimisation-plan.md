@@ -133,6 +133,7 @@ Host and FFmpeg wrapper:
     with FFmpeg's own `hwupload`: 595-637 fps at 1080p against 651-701
     for upload alone, and level at 2160p except noisy 4444 + alpha (items 31
     and 32; [hwupload benchmark](benchmarks/2026-12-06-rtx4000ada-hwupload.md)).
+    With item 31, noisy 4444 + alpha is level too over longer runs.
     Not done, on purpose:
     `cudaHostRegister` on the encoder's input frames. Upstream pools own
     those buffers and free them without telling the encoder, so it cannot
@@ -178,16 +179,17 @@ Benchmarking and tooling:
     (yuv422p10), but cuts 1080p hwupload from ~660 to ~245 fps, so
     `gpu_bench.sh` applies it only with `GPU_BENCH_HUGETLB=1`. The real fix
     is in FFmpeg (a buffer pool in the rawvideo demuxer), not here.
-31. [ ] **Zero-copy encoded packets.** `retrieve` returns a pointer into the
-    slot's page-locked packet buffer and the FFmpeg wrapper copies it into
-    an `AVPacket` on the encoder thread: ~0.4 ms for a 3.3 MB 1080p HQ
-    packet, ~4 ms for a 33 MB noisy 2160p 4444 one. That copy is why
-    noisy 4444 + alpha from CUDA frames reaches 50-53 fps over 300 frames
-    against 67 fps for FFmpeg's upload alone. Fix: let the caller keep a
-    packet buffer (a pool of page-locked buffers detached from slots, an
-    API call to release one) and wrap it in an `AVBufferRef`. Also: slots
+31. [x] **Zero-copy encoded packets.** `nvprores_encode_retrieve_buffer`
+    hands the caller the page-locked buffer the GPU wrote (with
+    `NVPRORES_PACKET_PADDING` zero bytes after it) until
+    `nvprores_packet_buffer_release`; released buffers return to a pool
+    shared by the encoder and its outstanding buffers, so release works
+    from any thread and after the encoder is destroyed. The FFmpeg encoder
+    wraps the buffer in the `AVPacket` (and dropped `AV_CODEC_CAP_DR1`).
+    Noisy 2160p 4444 + alpha from CUDA frames over 300 frames: 50-53 →
+    65-68 fps, against 68-70 for FFmpeg's upload alone. Still there: slots
     of a large-packet stream each allocate a ~41 MB page-locked buffer
-    (24 ms each), a fixed startup cost that short runs show.
+    (24 ms each), a startup cost that 60-frame runs show.
 32. [ ] **Host frames through FFmpeg** stay at 252-271 fps at 1080p (FFmpeg
     alone: 720-774), bound by the copy into page-locked staging on the
     encoder thread, and at 2160p 3 frames in flight are slower than one
