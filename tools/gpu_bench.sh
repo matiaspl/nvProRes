@@ -181,12 +181,16 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say "     prores_ks (FFmpeg)         $(timeit "$frames" $in -c:v prores_ks $opts -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$frames" $in -c:v prores_cuda -backend cpu $opts -f null -)"
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
-    $ff -v error -y $in -c:v prores_ks $opts "$shm/ks.mov"
-    $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$shm/nv.mov"
-    if [ "$(pktsum "$shm/ks.mov")" = "$(pktsum "$shm/nv.mov")" ]; then
+    local elog=$logs/bench-$name.log
+    rm -f "$shm/ks.mov" "$shm/nv.mov"
+    $ff -v error -y $in -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1
+    if ! $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$shm/nv.mov" >>"$elog" 2>&1 ||
+       [ ! -s "$shm/nv.mov" ]; then
+        say "     packets: not compared (prores_cuda -backend cuda encode failed, see $elog)"
+    elif [ "$(pktsum "$shm/ks.mov" 2>>"$elog")" = "$(pktsum "$shm/nv.mov" 2>>"$elog")" ]; then
         say "     packets: identical ($(stat -c %s "$shm/ks.mov") bytes)"
     else
-        say "     packets: DIFFER from prores_ks"
+        say "     packets: DIFFER from prores_ks (see $elog)"
     fi
     say "   decode (packets -> $pix frames, null output)"
     say "     prores (FFmpeg, SIMD)      $(timeit "$frames" -i "$shm/ks.mov" -f null -)"
