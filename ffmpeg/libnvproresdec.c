@@ -6,9 +6,9 @@
  * Produces the samples FFmpeg's prores decoder produces with its C IDCT
  * (the x86 SIMD IDCT differs on saturated content). Pixel formats and
  * precision follow proresdec: 12-bit output for ap4h/ap4x, 10-bit otherwise.
+ * The reference is FFmpeg 9.1, the latest release.
  */
 #include "libavutil/opt.h"
-#include "libavutil/pixdesc.h"
 
 #include "avcodec.h"
 #include "codec_internal.h"
@@ -24,17 +24,7 @@ typedef struct NvProResDecContext {
     int threads;
     NvProResDecoder* dec;
     int precision;
-    enum AVColorPrimaries container_primaries;
-    enum AVColorTransferCharacteristic container_trc;
-    enum AVColorSpace container_colorspace;
 } NvProResDecContext;
-
-/* proresdec: header values 0, 2 (unspecified) and 3 (reserved) defer to the
- * container. */
-static int describes_colour(int value, const char* name)
-{
-    return value != 0 && value != 2 && value != 3 && name;
-}
 
 static av_cold int nvpr_decode_init(AVCodecContext* avctx)
 {
@@ -55,9 +45,6 @@ static av_cold int nvpr_decode_init(AVCodecContext* avctx)
         s->precision = 10;
     }
     nvprores_decoder_set_precision(s->dec, s->precision);
-    s->container_primaries = avctx->color_primaries;
-    s->container_trc = avctx->color_trc;
-    s->container_colorspace = avctx->colorspace;
     avctx->bits_per_raw_sample = s->precision;
     av_log(avctx, AV_LOG_VERBOSE, "nvprores: %s backend\n",
            nvprores_backend_name(nvprores_decoder_backend(s->dec)));
@@ -101,12 +88,10 @@ static int nvpr_decode_frame(AVCodecContext* avctx, AVFrame* frame, int* got_fra
     if ((ret = ff_set_dimensions(avctx, fi.width, fi.height)) < 0) return ret;
     avctx->pix_fmt = pick_format(&fi, s->precision, &nvfmt);
     if (avctx->pix_fmt == AV_PIX_FMT_NONE) return AVERROR_INVALIDDATA;
-    avctx->color_primaries = describes_colour(fi.color_primaries, av_color_primaries_name(fi.color_primaries)) ?
-                             fi.color_primaries : s->container_primaries;
-    avctx->color_trc = describes_colour(fi.color_trc, av_color_transfer_name(fi.color_trc)) ?
-                       fi.color_trc : s->container_trc;
-    avctx->colorspace = describes_colour(fi.color_matrix, av_color_space_name(fi.color_matrix)) ?
-                        fi.color_matrix : s->container_colorspace;
+    /* as proresdec in FFmpeg 9.1: the header values, unchanged */
+    avctx->color_primaries = fi.color_primaries;
+    avctx->color_trc = fi.color_trc;
+    avctx->colorspace = fi.color_matrix;
     avctx->color_range = AVCOL_RANGE_MPEG;
 
     if ((ret = ff_get_buffer(avctx, frame, 0)) < 0) return ret;

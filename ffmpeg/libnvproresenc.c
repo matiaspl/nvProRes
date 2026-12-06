@@ -3,8 +3,9 @@
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
- * Output is the stream prores_ks produces for the same options: the library
- * is a port of prores_ks and both of its backends are bit-exact with it.
+ * Output is the stream prores_ks (FFmpeg 9.1, the latest release) produces
+ * for the same options: the library is a port of prores_ks and both of its
+ * backends are bit-exact with it.
  * Option names and defaults follow prores_ks; -q:v selects a fixed
  * quantiser exactly as there.
  */
@@ -43,12 +44,6 @@ static int map_format(enum AVPixelFormat f)
     case AV_PIX_FMT_YUV422P10: return NVPRORES_FMT_YUV422P10;
     case AV_PIX_FMT_YUV444P10: return NVPRORES_FMT_YUV444P10;
     case AV_PIX_FMT_YUVA444P10: return NVPRORES_FMT_YUVA444P10;
-    case AV_PIX_FMT_YUV422P12: return NVPRORES_FMT_YUV422P12;
-    case AV_PIX_FMT_YUV444P12: return NVPRORES_FMT_YUV444P12;
-    case AV_PIX_FMT_YUVA444P12: return NVPRORES_FMT_YUVA444P12;
-    case AV_PIX_FMT_P210: return NVPRORES_FMT_P210;
-    case AV_PIX_FMT_P216: return NVPRORES_FMT_P216;
-    case AV_PIX_FMT_UYVY422: return NVPRORES_FMT_UYVY;
     default: return NVPRORES_FMT_NONE;
     }
 }
@@ -81,9 +76,9 @@ static NvProResEncoder* get_encoder(AVCodecContext* avctx, int interlace, int* e
     p.qscale = avctx->global_quality / FF_QP2LAMBDA;
     p.alpha_bits = s->alpha_bits;
     p.interlace = interlace;
-    p.color_primaries = avctx->color_primaries;
-    p.color_trc = avctx->color_trc;
-    p.color_matrix = avctx->colorspace;
+    p.color_primaries = avctx->color_primaries & 0xff;   /* a byte, as prores_ks writes it */
+    p.color_trc = avctx->color_trc & 0xff;
+    p.color_matrix = avctx->colorspace & 0xff;
     if (s->vendor) {
         if (strlen(s->vendor) != 4) {
             av_log(avctx, AV_LOG_ERROR, "vendor ID should be 4 bytes\n");
@@ -168,6 +163,10 @@ static int nvpr_encode_frame(AVCodecContext* avctx, AVPacket* pkt, const AVFrame
     }
     if ((ret = ff_get_encode_buffer(avctx, pkt, bytes, 0)) < 0) return ret;
     memcpy(pkt->data, s->buf, bytes);
+    /* prores_ks takes the colour description from each frame */
+    pkt->data[22] = frame->color_primaries;
+    pkt->data[23] = frame->color_trc;
+    pkt->data[24] = frame->colorspace;
     *got_packet = 1;
     return 0;
 }
@@ -241,9 +240,11 @@ const FFCodec ff_prores_cuda_encoder = {
     .init           = nvpr_encode_init,
     FF_CODEC_ENCODE_CB(nvpr_encode_frame),
     .close          = nvpr_encode_close,
-    CODEC_PIXFMTS(AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10, AV_PIX_FMT_YUVA444P10,
-                  AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12, AV_PIX_FMT_YUVA444P12,
-                  AV_PIX_FMT_P210, AV_PIX_FMT_P216, AV_PIX_FMT_UYVY422),
+    /* The formats prores_ks takes, so FFmpeg hands both encoders the same
+     * frames (offering 12-bit or packed formats makes FFmpeg convert to them
+     * instead, and the library's conversion is not swscale's). The C API
+     * accepts more formats directly. */
+    CODEC_PIXFMTS(AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10, AV_PIX_FMT_YUVA444P10),
     .color_ranges   = AVCOL_RANGE_MPEG,
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
 };
