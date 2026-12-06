@@ -12,6 +12,10 @@ The ground rule is unchanged: packets stay byte-identical to FFmpeg 9.1's
 `prores_ks` and decoded samples identical to its C decoder. That rules out
 tensor-core or floating-point DCTs.
 
+The CPU backend is a go/no-go reference for testing the CUDA path, not a
+product: it is not benchmarked or optimised here. Shared-code changes only
+need to keep it correct.
+
 Legend: **[x]** done, **[~]** partly done or done differently, **[ ]** open.
 
 ## What the hardware changed
@@ -43,7 +47,7 @@ now matter more for end-to-end speed.
 1. [x] **No 64-bit division in index math.** 32-bit indices, 2-D grids;
    `k_fdct` runs all three planes in one launch.
 2. [x] **Faster quantiser division.** `QDiv`: exact 32-bit reciprocal,
-   checked exhaustively in `prores_tests`. Also ~15% on the CPU backend.
+   checked exhaustively in `prores_tests`.
 3. [~] **Parallel `k_layout`.** Slice sizes and per-row sums are parallel
    (`k_row_sizes`), but one thread still walks the macroblock rows (68 at
    1080p). A block-wide scan remains; small next to items 8 and 18.
@@ -118,29 +122,20 @@ Host and FFmpeg wrapper:
 22. [ ] **4444 + alpha at 2160p**: profile once 18-20 are in; alpha coding
     has not been looked at.
 
-CPU backend:
-
-23. [ ] **Lower bound in the CPU overquant search.** The CPU still walks it
-    serially (0.9 fps on noisy 1080p HQ). The bound only skips estimates,
-    so output stays identical.
-24. [ ] Recover the 1-2% the CPU lost on noisy sources from the shared-coder
-    changes in PR #4.
-25. [ ] The CPU decoder runs at 47-75% of FFmpeg's C decoder; profile it.
-
 Benchmarking and tooling:
 
-26. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
+23. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
     4444 noisy case failed on a full `/dev/shm`) and clean up between cases.
-27. [ ] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
+24. [ ] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
     so host-bound and GPU-bound cases are told apart in every report.
-28. [ ] Repeat the library bench and report the spread.
-29. [~] Toolchain: nvcc 13.1 cannot build on Fedora 44 (gcc 16; gcc 15
+25. [ ] Repeat the library bench and report the spread.
+26. [~] Toolchain: nvcc 13.1 cannot build on Fedora 44 (gcc 16; gcc 15
     clashes with glibc 2.43 `rsqrt`). The clang path works and the README
     shows it; still open: CI that builds both paths.
-30. [ ] Benchmark a second GPU class before tuning launch shapes to sm_89.
-31. [ ] Fix the stale comment in `CMakeLists.txt` that says the emulator
+27. [ ] Benchmark a second GPU class before tuning launch shapes to sm_89.
+28. [ ] Fix the stale comment in `CMakeLists.txt` that says the emulator
     has `__syncthreads`/warp semantics; it has neither.
-32. [ ] Native Windows build (raised in the original session): MSVC lacks
+29. [ ] Native Windows build (raised in the original session): MSVC lacks
     `__builtin_clz`, `__builtin_popcount` and `__attribute__((visibility))`,
     and the parity scripts are bash. WSL2 works without changes.
 
@@ -150,4 +145,4 @@ Benchmarking and tooling:
    needed.
 2. Decide the emulator question, then item 8 (with 13) on the encoder.
 3. Profile the decoder, then 11-12 and 21.
-4. CPU items 23-25 and tooling 26-28 in between; they are small.
+4. Tooling items 23-25 in between; they are small.
