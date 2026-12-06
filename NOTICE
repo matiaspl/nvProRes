@@ -1,0 +1,29 @@
+nvProRes
+Copyright (c) 2026 nvProRes contributors
+
+nvProRes is a derivative work of FFmpeg's ProRes implementation and is
+distributed under the GNU Lesser General Public License, version 2.1 or (at
+your option) any later version. See LICENSE.
+
+Ported from FFmpeg (https://ffmpeg.org), LGPL-2.1-or-later:
+
+  libavcodec/proresenc_kostya.c   ProRes encoder (prores_ks)
+      Copyright (c) 2012 Konstantin Shishkov
+      Copyright (c) 2012 Anatoliy Wasserman (alpha support)
+  libavcodec/proresdec.c          ProRes decoder
+      Copyright (c) 2010-2011 Maxim Poliakovski
+      Copyright (c) 2010-2011 Elvis Presley
+  libavcodec/proresdata.c         scan orders, quantisation matrices
+      Copyright (c) 2010-2011 Maxim Poliakovski
+  libavcodec/proresdsp.c          IDCT parameter sets
+  libavcodec/simple_idct_template.c
+      Copyright (c) 2000, 2001 Fabrice Bellard
+      Copyright (c) 2002-2004 Michael Niedermayer
+  libavcodec/jfdctint_template.c  integer forward DCT
+      Copyright (C) 1991-1996, Thomas G. Lane (Independent JPEG Group)
+
+The architecture (C API, CPU reference plus CUDA backend behind one
+interface, byte-identical verification, FFmpeg wrapper) follows nvVMX.
+
+Apple ProRes is a trademark of Apple Inc. This project is not affiliated with
+or endorsed by Apple.
