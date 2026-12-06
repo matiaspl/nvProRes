@@ -142,6 +142,12 @@ if(NVPRORES_WITH_TESTS)
     target_link_libraries(prores_emu_tests PRIVATE nvprores_emu)
     target_compile_definitions(prores_emu_tests PRIVATE NVPRORES_TEST_EMU=1)
     add_test(NAME prores_emu_tests COMMAND prores_emu_tests verify --quick)
+    # the same without CUDA graphs, and with a tiny starting packet buffer so
+    # every encoder takes the regrow-and-recode path on its first frame
+    add_test(NAME prores_emu_tests_nographs COMMAND prores_emu_tests verify --quick)
+    set_tests_properties(prores_emu_tests_nographs PROPERTIES ENVIRONMENT "NVPRORES_CUDA_GRAPHS=0")
+    add_test(NAME prores_emu_tests_regrow COMMAND prores_emu_tests verify --quick)
+    set_tests_properties(prores_emu_tests_regrow PROPERTIES ENVIRONMENT "NVPRORES_CUDA_PACKET_BYTES=4096")
     # the CLI on the emulated CUDA backend, for FFmpeg parity of the GPU path
     add_executable(prorescli_emu tools/prorescli.cpp)
     target_link_libraries(prorescli_emu PRIVATE nvprores_emu)

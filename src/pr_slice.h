@@ -33,27 +33,39 @@ PR_HD void slice_field(const EncGeom& g, const SliceGeom& s, int* line_add, int*
     field_params(g.height, g.ppf, g.tff, s.picture, s.mb_y, line_add, pic_h);
 }
 
-// Row r of block b of slice s in DCT plane p (prores_ks get_slice_data).
-// Returns false when the macroblock starts beyond the plane (zero block).
-PR_HD bool gather_block_row(const EncGeom& g, PlaneView pv, int p, const SliceGeom& s, int b, int r,
-                            int16_t* out8)
+// Source of row r of block b of slice s in DCT plane p (prores_ks
+// get_slice_data): the plane row, the first sample column x and the plane
+// width w used to clamp columns. Returns null when the macroblock starts
+// beyond the plane (zero block).
+PR_HD const uint16_t* block_row_src(const EncGeom& g, PlaneView pv, int p, const SliceGeom& s,
+                                    int b, int r, int* x, int* w)
 {
     int bpm = g.bpm[p];
     int mb = b / bpm, sub = b % bpm;
     int dx, dy;
     block_offset(bpm, p > 0, sub, &dx, &dy);
-    int w = g.plane_width[p];
+    *w = g.plane_width[p];
     int x_mb = (s.mb_x + mb) * g.mbw[p];
-    if (x_mb >= w) {
-        for (int c = 0; c < 8; c++) out8[c] = 0;
-        return false;
-    }
+    if (x_mb >= *w) return nullptr;
     int line_add, pic_h;
     slice_field(g, s, &line_add, &pic_h);
     int fy = pr_min((s.mb_y << 4) + dy + r, pic_h - 1);
-    const uint16_t* src = pv.data + (size_t)(fy * g.ppf + line_add) * pv.stride;
-    int x = x_mb + dx;
-    for (int c = 0; c < 8; c++) out8[c] = (int16_t)src[pr_min(x + c, w - 1)];
+    *x = x_mb + dx;
+    return pv.data + (size_t)(fy * g.ppf + line_add) * pv.stride;
+}
+
+// Row r of block b of slice s in DCT plane p, with edge clamping.
+// Returns false when the macroblock starts beyond the plane (zero block).
+PR_HD bool gather_block_row(const EncGeom& g, PlaneView pv, int p, const SliceGeom& s, int b, int r,
+                            int16_t* out8)
+{
+    int x = 0, w = 0;
+    const uint16_t* src = block_row_src(g, pv, p, s, b, r, &x, &w);
+    if (!src) {
+        for (int c = 0; c < 8; c++) out8[c] = 0;
+        return false;
+    }
+    for (int c = 0; c < 8; c++) out8[c] = (int16_t)pr_ldg(src + pr_min(x + c, w - 1));
     return true;
 }
 
@@ -79,7 +91,7 @@ struct AlphaFetch {
         int r = i / sw, c = i - r * sw;
         int fy = pr_min(y0 + r, pic_h - 1);
         int fx = pr_min(x0 + c, width - 1);
-        return alpha_from10(plane[(size_t)(fy * ppf + line_add) * stride + fx], abits);
+        return alpha_from10(pr_ldg(plane + (size_t)(fy * ppf + line_add) * stride + fx), abits);
     }
 };
 

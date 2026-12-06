@@ -28,6 +28,14 @@ int cuda_alloc(int, size_t, void** ptr)
 
 void cuda_free(void*) {}
 
+int cuda_host_alloc(int, size_t, void** ptr)
+{
+    *ptr = nullptr;
+    return NVPRORES_ERR_NO_DEVICE;
+}
+
+void cuda_host_free(void*) {}
+
 int cuda_copy(void*, const void*, size_t, int) { return NVPRORES_ERR_NO_DEVICE; }
 
 } // namespace nvpr
