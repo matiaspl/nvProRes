@@ -67,13 +67,14 @@ run long_depth1 "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 12 "-profile:v h
 FO="s=720x486:r=25:d=0.24,format=yuv422p10le,$N"
 run field_switch "testsrc2=$FO,setfield=tff[a];testsrc2=$FO,setfield=bff[b];[a][b]concat[out0]" 12 "-profile:v hq -flags +ildct"
 
-# CUDA frames (hwupload_cuda): encoded in device memory, same packets
+# CUDA frames (hwupload into the primary context): encoded in device memory,
+# same packets. hwupload_cuda would make a context of its own.
 run_hw() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
     name=$1 src=$2 frames=$3 opts=$4
     $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
         { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
     if $ff -v error -y -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
-            -f lavfi -i "$src" -vf hwupload_cuda -frames:v "$frames" -c:v prores_cuda $opts "$work/nv.mov" &&
+            -f lavfi -i "$src" -vf hwupload -frames:v "$frames" -c:v prores_cuda $opts "$work/nv.mov" &&
        [ "$(pkts "$work/nv.mov")" = "$(pkts "$work/ks.mov")" ]; then
         echo "ok   $name (CUDA frames)"; pass=$((pass+1))
     else
@@ -82,11 +83,14 @@ run_hw() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
 }
 case " $backends " in
 *" cuda "*)
-    if $ff -hide_banner -filters 2>/dev/null | grep -q hwupload_cuda; then
-        run_hw hw_422     "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 10 "-profile:v hq"
-        run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N" 6 "-profile:v 4444"
+    if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
+       $ff -v error -init_hw_device cuda=cu:0 -f lavfi -i testsrc2 -frames:v 1 -f null - 2>/dev/null; then
+        # the upload format is named: left to itself FFmpeg may pick
+        # yuv422p16, which the encoder does not take
+        run_hw hw_p216    "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p216le" 10 "-profile:v hq"
+        run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
     else
-        echo "skip CUDA frames: this FFmpeg has no hwupload_cuda"
+        echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
     fi ;;
 esac
 

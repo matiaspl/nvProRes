@@ -16,6 +16,10 @@
  *   decode  packet upload | graph: clear, tables, entropy, idct, alpha
  *           [, pack] | [pack] | download | sync
  *
+ * The library's streams are non-blocking. Device images are waited for on
+ * the GPU: work queued on the legacy default stream, or on the stream given
+ * with nvprores_encoder_set_input_stream, before the encode call.
+ *
  * Host images and packets that are not page-locked go through page-locked
  * staging buffers, copied in bands so the CPU copy of one band overlaps the
  * DMA of the previous one. Page-locked caller buffers (nvprores_host_alloc,
@@ -268,7 +272,12 @@ class Stream {
 public:
     int create()
     {
-        CK(cudaStreamCreate(&s_));
+        // Non-blocking: the legacy default stream does not wait for it. With
+        // a blocking stream, another thread's work on the legacy stream
+        // (FFmpeg's CUDA uploads) fails while a graph is being recorded here
+        // (CUDA_ERROR_STREAM_CAPTURE_IMPLICIT). Device input waits for the
+        // legacy stream explicitly instead (CudaEncoder::start).
+        CK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
         for (cudaEvent_t& e : ev_) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         return NVPRORES_OK;
     }
@@ -682,8 +691,10 @@ private:
     int start(Slot& S, const ImageDesc& img, bool img_device)
     {
         cudaStream_t s = S.stream.get();
-        if (img_device && input_stream_) {
-            CK(cudaEventRecord(S.input, input_stream_));
+        if (img_device) {
+            // the image's producer: the caller's stream, else the legacy
+            // default stream (which our non-blocking streams do not follow)
+            CK(cudaEventRecord(S.input, input_stream_ ? input_stream_ : cudaStreamLegacy));
             CK(cudaStreamWaitEvent(s, S.input, 0));
         }
         ImageDesc src = img;

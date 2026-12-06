@@ -119,7 +119,7 @@ wrapper test).
 Host and FFmpeg wrapper:
 
 19. [~] **FFmpeg wrapper memory.** The encoder takes `AV_PIX_FMT_CUDA` frames
-    (hwupload_cuda, NVDEC) from device memory; they must be in the primary
+    (hwupload, NVDEC) from device memory; they must be in the primary
     context, and the encoder waits on their stream on the GPU
     (`nvprores_encoder_set_input_stream`). Not done, on purpose:
     `cudaHostRegister` on the encoder's input frames. Upstream pools own

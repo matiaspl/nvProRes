@@ -250,12 +250,16 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 - The encoder keeps `-frames_in_flight` frames (default 3) in the library at
   once, so its packets come out that many frames late (`AV_CODEC_CAP_DELAY`).
 - With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
-  frames, for example from `hwupload_cuda` or NVDEC, and encodes them where
-  they are. They must be in the primary CUDA context:
+  frames, for example from `hwupload` or NVDEC, and encodes them where they
+  are. They must be in the primary CUDA context, so upload with `hwupload`
+  and `-filter_hw_device` (`hwupload_cuda` makes a context of its own). In
+  practice that means 4:2:2 uploaded as p210 or p216, named before
+  `hwupload`, since FFmpeg may otherwise pick yuv422p16. FFmpeg's CUDA
+  frames have no 4:4:4 format with alpha.
 
   ```sh
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
-         -i in.mov -vf format=yuv422p10le,hwupload_cuda -c:v prores_cuda out.mov
+         -i in.mov -vf format=p210le,hwupload -c:v prores_cuda out.mov
   ```
 - The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
   yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the

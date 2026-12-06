@@ -11,9 +11,13 @@
  *
  * Up to -frames_in_flight frames are encoded at once (the library's
  * submit/retrieve API), so packets come out that many frames behind the
- * input. CUDA frames (hwupload_cuda, NVDEC) are encoded in place; they must
- * live in the device's primary CUDA context
- * (-init_hw_device cuda=cu:0,primary_ctx=1).
+ * input. CUDA frames (hwupload, NVDEC) are encoded in place; they must live
+ * in the device's primary CUDA context
+ * (-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu with the
+ * hwupload filter; hwupload_cuda makes a context of its own). Their software
+ * format must be p210/p216 (name it: format=p210le,hwupload) or one of the
+ * three software formats; FFmpeg's CUDA frames have no 4:4:4 format with
+ * alpha.
  */
 #include "config.h"
 
@@ -154,15 +158,22 @@ static int init_cuda_frames(AVCodecContext* avctx)
     }
     fc = (AVHWFramesContext*)avctx->hw_frames_ctx->data;
     hw = fc->device_ctx->hwctx;
-    s->format = map_format(fc->sw_format);
+    /* 10-bit 4:2:2 is uploaded as p210 or p216; the library reads their top
+     * 10 bits, which is exact for 10-bit sources */
+    s->format = fc->sw_format == AV_PIX_FMT_P210 ? NVPRORES_FMT_P210 :
+                fc->sw_format == AV_PIX_FMT_P216 ? NVPRORES_FMT_P216 :
+                map_format(fc->sw_format);
     if (s->format == NVPRORES_FMT_NONE) {
         av_log(avctx, AV_LOG_ERROR, "CUDA frames of %s are not supported (use %s)\n",
-               av_get_pix_fmt_name(fc->sw_format), "yuv422p10le, yuv444p10le or yuva444p10le");
+               av_get_pix_fmt_name(fc->sw_format),
+               "p210, p216, yuv422p10le, yuv444p10le or yuva444p10le, "
+               "e.g. -vf format=p210le,hwupload");
         return AVERROR(EINVAL);
     }
     if (!hw->internal || !(hw->internal->flags & AV_CUDA_USE_PRIMARY_CONTEXT)) {
         av_log(avctx, AV_LOG_ERROR, "CUDA frames must be in the primary context: "
-               "-init_hw_device cuda=cu:0,primary_ctx=1\n");
+               "-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu and the "
+               "hwupload filter (hwupload_cuda makes a context of its own)\n");
         return AVERROR(EINVAL);
     }
     /* which device: ask the library about a frame from the pool */

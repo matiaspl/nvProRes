@@ -242,8 +242,9 @@ NVPRORES_API int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResI
 /* Device images produced on another CUDA stream (a cudaStream_t or CUstream
  * of the encoder's device, in the device's primary context): every later
  * frame waits on the GPU for the work queued on `stream` up to its encode or
- * submit call, without blocking the host. NULL (the default) waits for
- * nothing beyond the legacy default stream. CUDA backend only. */
+ * submit call, without blocking the host. NULL (the default) waits for the
+ * legacy default stream. Work on other streams must be finished by the
+ * caller. CUDA backend only. */
 NVPRORES_API int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream);
 
 /* Frames in flight. submit queues a frame and returns without waiting for

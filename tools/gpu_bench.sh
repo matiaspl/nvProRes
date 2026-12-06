@@ -121,11 +121,11 @@ if [ ! -f "$ff_src/configure" ]; then
         die "cloning FFmpeg failed, see $logs/ffmpeg-clone.log"
 fi
 run ffmpeg-apply "$here/ffmpeg/apply.sh" "$ff_src" || die "apply.sh failed"
-# CUDA frames (hwupload_cuda) need nv-codec-headers (ffnvcodec.pc)
+# CUDA frames (hwupload) need nv-codec-headers (ffnvcodec.pc)
 ff_cuda= ff_cuda_filters=
 if pkg-config --exists ffnvcodec; then
     ff_cuda="--enable-ffnvcodec --enable-cuda"
-    ff_cuda_filters=",hwupload_cuda,hwupload,hwdownload"
+    ff_cuda_filters=",hwupload,hwdownload"
 else
     say "note: no ffnvcodec (nv-codec-headers): CUDA-frame cases are skipped"
 fi
@@ -205,8 +205,8 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES "encoder opts" [filter]
     say "     prores_cuda -backend cuda  $(timeit "$frames" $in -c:v prores_cuda -backend cuda $opts -f null -)"
     say "       ... -frames_in_flight 1  $(timeit "$frames" $in -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
     if [ -n "$ff_cuda" ]; then
-        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}hwupload_cuda"
-        say "     prores_cuda, CUDA frames   $(timeit "$frames" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload_cuda)"
+        local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -f rawvideo -pix_fmt $pix -s $size -i $src -vf ${vf:+$vf,}format=p210le,hwupload"
+        say "     prores_cuda, CUDA frames   $(timeit "$frames" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov"
