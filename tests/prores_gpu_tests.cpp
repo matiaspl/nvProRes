@@ -326,6 +326,10 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
             if (buf) {
                 held.push_back({ buf, pk, got });
             } else if (e || pk.size != r.size() || std::memcmp(pk.data, r.data(), r.size()) != 0) {
+                size_t at = 0;
+                while (!e && at < pk.size && at < r.size() && pk.data[at] == r[at]) at++;
+                std::printf("  frame %d: error %d, %zu bytes (expected %zu), first difference at %zu\n",
+                            got, e, (size_t)pk.size, r.size(), at);
                 bad++;
             }
             got++;
@@ -659,6 +663,8 @@ int verify(bool quick)
         { "uhd_hq",      3840, 2160, NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   -2, false },
         { "noise_hq",    640,  360,  NVPRORES_FMT_YUV422P10,   3, -1, 0, 0, 0, 0,   -2, true, true },
         { "noise_a_mbs1",256,  144,  NVPRORES_FMT_YUVA444P10,  4, 16, 1, 1, 0, 400, -2, true, true },
+        // the longest codewords and the most output words per warp step
+        { "noise_xq_q1", 512,  288,  NVPRORES_FMT_YUV444P12,   5, -1, 0, 0, 1, 0,   -2, true, true },
     };
     for (const Case& c : cases) {
         if (quick && !c.quick) continue;

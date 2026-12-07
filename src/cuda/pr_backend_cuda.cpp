@@ -69,7 +69,7 @@ public:
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
     ~DevBuf() { release(); }
-    bool ensure(size_t bytes, bool zero = false)
+    bool ensure(size_t bytes)
     {
         if (bytes <= size_ && ptr_) return true;
         release();
@@ -80,7 +80,21 @@ public:
             return false;
         }
         size_ = bytes;
-        if (zero && cudaMemset(ptr_, 0, bytes) != cudaSuccess) return false;
+        return true;
+    }
+    // As ensure(); a new allocation is cleared on stream s, ahead of the
+    // work queued there next. (A plain cudaMemset goes to the legacy default
+    // stream, which the library's non-blocking streams do not wait for: it
+    // could clear the buffer after a frame had already written it.)
+    bool ensure_zeroed(size_t bytes, cudaStream_t s)
+    {
+        if (bytes <= size_ && ptr_) return true;
+        if (!ensure(bytes)) return false;
+        if (cudaMemsetAsync(ptr_, 0, size_, s) != cudaSuccess) {
+            cudaGetLastError();
+            release();
+            return false;
+        }
         return true;
     }
     void release()
@@ -473,6 +487,7 @@ public:
         CK(cudaMemcpy(header_.as<void>(), cfg_.frame_header, sizeof(cfg_.frame_header),
                       cudaMemcpyHostToDevice));
         CK(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device_));
+        CK(cudaDeviceGetAttribute(&sm_threads_, cudaDevAttrMaxThreadsPerMultiProcessor, device_));
         // Slot 0 now, so running out of memory shows at create time; the
         // others when a frame first needs them.
         return slot(0) ? NVPRORES_OK : last_slot_error_;
@@ -661,7 +676,8 @@ private:
         const int widths[4] = { g.width, cw, cw, g.width };
         const size_t rows = (size_t)gpu::layout_rows(g);
 
-        bool ok = S.est.ensure(ns * sizeof(SliceEst), true) &&
+        cudaStream_t s = S.stream.get();
+        bool ok = S.est.ensure_zeroed(ns * sizeof(SliceEst), s) &&
                   S.qest.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
                   S.work.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
                   S.work_count.ensure(2 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
@@ -676,11 +692,11 @@ private:
                   // grown on demand: the layout pass knows the exact size
                   S.packet.ensure(initial_packet_bytes(g));
         for (int p = 0; ok && p < 3; p++)
-            ok = S.coeff[p].ensure(ns * g.max_blocks[p] * 64 * sizeof(int16_t), true);
+            ok = S.coeff[p].ensure_zeroed(ns * g.max_blocks[p] * 64 * sizeof(int16_t), s);
         for (int p = 0; ok && p < 4; p++) {
             if (p == 3 && !g.alpha_bits) break;
-            ok = S.planes[p].ensure((size_t)gpu::plane_stride(widths[p]) * g.height *
-                                    sizeof(uint16_t), true);
+            ok = S.planes[p].ensure_zeroed((size_t)gpu::plane_stride(widths[p]) * g.height *
+                                               sizeof(uint16_t), s);
         }
         if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
 
@@ -700,8 +716,10 @@ private:
         P.work = S.work.as<int>();
         P.work_count = S.work_count.as<int>();
         P.qall = S.qall.as<int>();
-        // 4 blocks of 128 threads per SM and plane: full occupancy.
-        P.work_blocks = 4 * (sms_ > 0 ? sms_ : 1);
+        // 12 blocks of 4 warps per SM and plane: 48 warps, full occupancy
+        // on sm_89 (warp per work item).
+        P.work_blocks = 12 * (sms_ > 0 ? sms_ : 1);
+        P.serial_threads = serial_threads();
         P.alpha_est = S.alpha_est.as<int>();
         P.nodes = S.nodes.as<TrellisNode>();
         P.slot = S.slot.as<int>();
@@ -773,6 +791,14 @@ private:
     int device_;
     int depth_;
     int sms_ = 0;
+    int sm_threads_ = 0;
+    // From this many threads of per-thread estimates on, the GPU is full
+    // enough that they beat a warp per estimate (gpu::EncParams).
+    long long serial_threads() const
+    {
+        if (const char* e = std::getenv("NVPRORES_CUDA_SERIAL_THREADS")) return std::atoll(e);
+        return (long long)(sms_ > 0 ? sms_ : 1) * (sm_threads_ > 0 ? sm_threads_ : 1024) / 2;
+    }
     DevBuf tables_, slices_, header_;   // shared by all slots, read-only
     std::vector<std::unique_ptr<Slot>> slots_;
     int last_slot_error_ = NVPRORES_OK;
@@ -929,7 +955,7 @@ private:
                                           : (size_t)gpu::plane_stride(widths[p]) * h * sizeof(uint16_t);
             if (n != S.plane_bytes[p]) {
                 S.planes[p].release();
-                if (n && !S.planes[p].ensure(n, true)) return NVPRORES_ERR_OUT_OF_MEMORY;
+                if (n && !S.planes[p].ensure_zeroed(n, s)) return NVPRORES_ERR_OUT_OF_MEMORY;
                 S.plane_bytes[p] = n;
             }
         }

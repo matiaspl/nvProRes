@@ -29,10 +29,12 @@ for every test:
         |
    rate control
      estimate the profile's
-     quantisers .................... k_est_planes   thread / (slice, plane, q)
+     quantisers .................... k_est_planes   warp or thread /
+                                                    (slice, plane, q)
      overquant search: bounds,
      work list, estimates .......... k_oq_bound,    thread / (slice, q),
-                                     k_est_work     (item, plane)
+                                     k_est_work     warp or thread /
+                                                    (item, plane)
      per-row trellis ............... k_trellis_step thread / (MB row, q),
                                                     one launch per slice column
         |
@@ -41,8 +43,9 @@ for every test:
      row offsets, frame/picture
      headers ....................... k_layout       one thread (walks rows)
         |
-   Rice / Exp-Golomb + alpha runs,
-   written into the final packet ... k_encode       thread / (slice, plane)
+   Rice / Exp-Golomb, written into
+   the final packet ................ k_encode       warp / (slice, plane)
+   alpha runs ...................... k_encode_alpha thread / slice
         |
  ProRes frame (host or CUDA memory)
 ```
@@ -428,11 +431,17 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   whole frame (slice sizes, offsets, index tables) before entropy coding.
   Every (slice, plane) is then coded straight into its final place in the
   packet, with no compaction pass and no second write.
-- **Thread-independent kernels.** No kernel uses shared memory, barriers or
-  warp intrinsics. Each thread owns one output, so its arithmetic is exactly
-  the CPU's. This favours
-  correctness over peak speed.
-- **Cheap paths inside the per-thread model.** Quantiser division is a
+- **One output per thread, or per warp.** Most kernels give each thread
+  one output (a sample unit, an 8x8 block, a trellis node), so its
+  arithmetic is exactly the CPU's. Entropy coding and rate estimation of a
+  slice plane use a whole warp instead (`src/cuda/pr_warp.cuh`): 32 lanes
+  take 32 consecutive coefficients in coding order, and the coder's context
+  (the run since the last nonzero level, that level's run and size, the DC
+  codebook) comes from a ballot and shuffles. Each codeword is still the one
+  `pr_core.h` computes (`vlc_codeword`, checked against `encode_vlc` by
+  `prores_tests`). Coded bits collect in a per-warp ring of 32-bit words in
+  shared memory and go to the packet a word at a time.
+- **Cheap paths.** Quantiser division is a
   multiply by an exact 32-bit reciprocal (`QDiv` in `pr_core.h`, checked
   against the hardware divide for every divisor up to 2^15 and every
   16-bit numerator by `prores_tests`). This also speeds up the CPU backend.
@@ -488,12 +497,19 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   for the decoder it is clearing, tables, entropy decoding, IDCT, alpha and
   packing into the staging image. A change of parameters or buffers
   records it again. Set `NVPRORES_CUDA_GRAPHS=0` to launch kernels directly.
+- **Warp or thread per estimate.** A warp finishes one plane estimate many
+  times sooner than a thread, but issues about twice the instructions.
+  With few estimates (1080p, short overquant lists) the GPU is mostly idle
+  and the warp wins; with enough to fill it (2160p's profile range, long
+  lists) the thread does. The switch is at half the GPU's resident
+  threads, measured on an RTX 4000 Ada; `NVPRORES_CUDA_SERIAL_THREADS`
+  overrides it (threads of per-thread estimates, all planes).
 - **Known performance limits**, from the hardware profile:
-  - entropy coding (`k_encode`) is one thread per slice plane, about
-    1.5 ms of a 1080p frame and now the largest kernel;
-  - a plane estimate is a serial walk over about 2,000 coefficients
-    (roughly 0.35 ms on the RTX 4000 Ada), and each rate-control pass waits
-    for its slowest one;
+  - the overquant lower bounds (`k_oq_bound`, `k_oq_bound_all`) are still
+    a serial walk per (slice, quantiser), about 0.35-0.45 ms of a 1080p
+    frame now that coding and estimation take less;
+  - alpha is estimated and coded by one thread per slice (about 1 ms of a
+    2160p 4444 + alpha frame);
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane (0.6 ms of a clean 1080p
     frame, against 0.06 ms for the IDCT); frames in flight hide it, but

@@ -41,7 +41,8 @@ set(NVPRORES_CUDA_DEPS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/pr_slice.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/pr_formats.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/pr_layout.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/pr_cuda.h)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/pr_cuda.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/pr_warp.cuh)
 
 set(NVPRORES_HAVE_CUDA OFF)
 if(NVPRORES_WITH_CUDA AND NVPRORES_CUDA_CLANG)
