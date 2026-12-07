@@ -499,6 +499,44 @@ void test_coder_paths()
         CHECK(cw_bad == 0, "vlc_codeword vs encode_vlc: %lld mismatches", cw_bad);
     }
 
+    // alpha_diff_code / alpha_run_code write what put_alpha_diff /
+    // put_alpha_run write; the diff code is as long as est_alpha_diff.
+    {
+        long long a_bad = 0;
+        auto same = [&](auto put_ref, uint32_t v, int len) {
+            uint8_t o1[8] = { 0 }, o2[8] = { 0 };
+            BitWriter w1, w2;
+            w1.init(o1, sizeof(o1));
+            w2.init(o2, sizeof(o2));
+            w1.put(3, 5);
+            w2.put(3, 5);
+            put_ref(w1);
+            w2.put(len, v);
+            w1.flush();
+            w2.flush();
+            return w1.pos == w2.pos && std::memcmp(o1, o2, w1.pos) == 0 && (len >= 32 || !(v >> len));
+        };
+        for (int abits : { 8, 16 }) {
+            const int mask = (1 << abits) - 1;
+            const int step = abits == 8 ? 1 : 97;   // 16-bit: a sample of pairs
+            for (int cur = 0; cur <= mask; cur += step)
+                for (int prev = 0; prev <= mask; prev += step) {
+                    for (int pv : { prev, (cur + 1) & mask, (cur - 1) & mask, (cur + 64) & mask }) {
+                        int len = 0;
+                        const uint32_t v = alpha_diff_code(cur, pv, abits, &len);
+                        a_bad += len != est_alpha_diff(cur, pv, abits) ||
+                                 !same([&](BitWriter& w) { put_alpha_diff(w, cur, pv, abits); }, v, len);
+                    }
+                }
+        }
+        for (int run = 0; run < 0x8000; run++) {
+            int len = 0;
+            const uint32_t v = alpha_run_code(run, &len);
+            a_bad += !same([&](BitWriter& w) { put_alpha_run(w, run); }, v, len);
+        }
+        CHECK(a_bad == 0, "alpha codewords vs put_alpha_*: %lld mismatches", a_bad);
+    }
+
     uint8_t mat[64];
     for (int k = 0; k < 64; k++) mat[k] = (uint8_t)(4 + (k * 7) % 60);
     mat[5] = 1;     // the extremes a byte allows

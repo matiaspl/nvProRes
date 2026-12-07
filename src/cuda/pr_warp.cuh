@@ -304,5 +304,103 @@ __device__ __forceinline__ uint32_t warp_encode_plane(WarpRing* ring, uint8_t* o
     return w.finish();
 }
 
+// ---------------------------------------------------------------- alpha
+
+// Alpha run coding of one slice (encode_alpha / estimate_alpha) by a whole
+// warp. The coder walks the samples in row order and, at every sample that
+// differs from the one before it, codes the run of repeats before it and
+// the difference; the first sample always codes a difference (from the
+// all-ones value), and the slice ends with the last run. Lane l takes
+// sample base + l: its predecessor comes from __shfl_up (lane 0: carried),
+// and the run from the position of the previous change, found with a
+// ballot. Calls emit(change, idx, run, cur, prev) on all lanes for every
+// step with a change; returns the final run.
+template <class Emit>
+__device__ __forceinline__ int warp_alpha(int num, int abits, const AlphaFetch& af, Emit& emit)
+{
+    const int l = lane_id();
+    const unsigned below_mask = (1u << l) - 1;
+    int last = (1 << abits) - 1, last_change = 0;
+    for (int base = 0; base < num; base += 32) {
+        const int idx = base + l;
+        const bool valid = idx < num;
+        const int cur = valid ? af(idx) : 0;
+        int prev = __shfl_up_sync(kFullMask, cur, 1);
+        if (l == 0) prev = last;
+        const bool change = valid && (idx == 0 || cur != prev);
+        const unsigned mask = __ballot_sync(kFullMask, change);
+        last = __shfl_sync(kFullMask, cur, pr_min(31, num - 1 - base));
+        if (!mask) continue;
+        const unsigned below = mask & below_mask;
+        const int run = idx - (below ? base + 31 - __clz((int)below) : last_change) - 1;
+        emit(change, idx, run, cur, prev);
+        last_change = base + 31 - __clz((int)mask);
+    }
+    return num - 1 - last_change;
+}
+
+// estimate_alpha (prores_ks's estimate) and alpha_exact_bytes in one pass.
+struct AlphaEstEmit {
+    int abits;
+    int est = 0, exact = 0;
+    __device__ __forceinline__ void operator()(bool change, int idx, int run, int cur, int prev)
+    {
+        if (!change) return;
+        int dl = 0, rl = 0;
+        alpha_diff_code(cur, prev, abits, &dl);
+        est += dl;
+        exact += dl;
+        if (idx) {
+            alpha_run_code(run, &rl);
+            exact += rl;
+            est += run ? rl - 1 : 1;
+        }
+    }
+};
+
+__device__ __forceinline__ void warp_estimate_alpha(const AlphaFetch& af, int num, int* est,
+                                                    int* exact_bytes)
+{
+    AlphaEstEmit e{ af.abits };
+    const int run = warp_alpha(num, af.abits, af, e);
+    int rl = 0;
+    alpha_run_code(run, &rl);
+    const int est_sum = warp_sum(e.est) + (run ? rl - 1 : 0);
+    const int exact = warp_sum(e.exact) + rl;
+    *est = est_sum;
+    *exact_bytes = ((exact + 7) & ~7) >> 3;
+}
+
+struct AlphaEncodeEmit {
+    WarpWriter* w;
+    int abits;
+    __device__ __forceinline__ void operator()(bool change, int idx, int run, int cur, int prev)
+    {
+        int n = 0, rl = 0, dl = 0;
+        uint32_t rv = 0, dv = 0;
+        if (change) {
+            dv = alpha_diff_code(cur, prev, abits, &dl);
+            if (idx) rv = alpha_run_code(run, &rl);
+            n = rl + dl;
+        }
+        w->add(n, rl, rv, dv);
+    }
+};
+
+// encode_alpha by a whole warp into out (cap bytes); returns the bytes the
+// alpha plane takes.
+__device__ __forceinline__ uint32_t warp_encode_alpha(WarpRing* ring, uint8_t* out, uint32_t cap,
+                                                      const AlphaFetch& af, int num)
+{
+    WarpWriter w;
+    w.init(ring, out, cap);
+    AlphaEncodeEmit e{ &w, af.abits };
+    const int run = warp_alpha(num, af.abits, af, e);
+    int rl = 0;
+    const uint32_t rv = alpha_run_code(run, &rl);
+    w.add(lane_id() == 0 ? rl : 0, 0, 0, rv);
+    return w.finish();
+}
+
 } // namespace gpu
 } // namespace nvpr

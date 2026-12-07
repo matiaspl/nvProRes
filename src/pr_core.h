@@ -836,6 +836,32 @@ PR_HD void put_alpha_run(W& pb, int run)
     }
 }
 
+// put_alpha_diff and put_alpha_run as one right-aligned codeword of *len
+// bits (the GPU's warp coder places them; prores_tests checks them
+// against the two above). The diff code's length is also est_alpha_diff.
+PR_HD uint32_t alpha_diff_code(int cur, int prev, int abits, int* len)
+{
+    const int dbits = (abits == 8) ? 4 : 7;
+    const int dsize = 1 << (dbits - 1);
+    const int diff = alpha_wrap_diff(cur, prev, abits, dsize);
+    if (diff < -dsize || diff > dsize || !diff) {
+        *len = abits + 1;
+        return (1u << abits) | ((uint32_t)diff & ((1u << abits) - 1));
+    }
+    *len = dbits + 1;
+    return ((uint32_t)(pr_abs(diff) - 1) << 1) | (uint32_t)(diff < 0);
+}
+
+PR_HD uint32_t alpha_run_code(int run, int* len)
+{
+    if (!run) {
+        *len = 1;
+        return 1;
+    }
+    *len = run < 0x10 ? 5 : 16;
+    return (uint32_t)run;
+}
+
 // fetch(i) returns the i-th alpha value of the slice (16 rows of
 // 16*mbs samples, row major), already scaled to abits.
 template <class W, class F>
