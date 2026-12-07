@@ -33,6 +33,8 @@ enum { TAB_SCAN = 0, TAB_LUMA = 64, TAB_CHROMA = 128, TAB_BYTES = 192 };
 #define OVERQUANT_PASS 16
 #endif
 enum { QEST_SLOTS = 128 };
+// Entries per (slice, plane) of EncParams::nzc: q = 0 .. NZ_ALWAYS.
+enum { NZC_Q = NZ_ALWAYS + 1 };
 static_assert(TRELLIS_WIDTH - 1 <= QEST_SLOTS && OVERQUANT_PASS <= QEST_SLOTS, "QEST_SLOTS");
 
 struct EncParams {
@@ -49,6 +51,8 @@ struct EncParams {
     long long serial_threads;  // estimates (x 3 planes) from which a thread
                                // per estimate beats a warp per estimate
     int* qall;               // per slice: no quantiser of the current pass can fit
+    uint16_t* nzc;           // per (slice, plane): NZC_Q counts, [q] = AC coefficients
+                             // still nonzero at q (k_oq_hist)
     int* alpha_est;
     TrellisNode* nodes;
     int* slot;

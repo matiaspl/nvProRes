@@ -16,6 +16,8 @@
  *   k_est_planes_*  plane bits and error, min..max quant    warp or thread /
  *                                                           (slice, plane, q)
  *   k_est_q         sums per quantiser, overquant start     thread / slice
+ *   k_oq_hist       per plane, how many AC coefficients    warp / (slice, plane)
+ *                   are nonzero at each q (for the bounds)
  *   overquant search, two passes over q = max_quant+1 .. 128:
  *     k_oq_bound_all  one lower bound for the whole pass    thread / slice
  *     k_oq_bound      lower bound per q; the q that may     thread / (slice, q)
@@ -257,6 +259,74 @@ __global__ void k_est_planes_warp(EncParams P, int q0, int n)
     est_plane_warp(P, tab[warp_in_block()], si, (int)blockIdx.y, q0, j);
 }
 
+// Before the overquant search, warp per (slice, plane) of the slices still
+// searching, grid.y = plane: count_nonzero_ac for every quantiser at once.
+// Each AC coefficient goes to bin nonzero_upto (the highest q at which its
+// level is nonzero), and P.nzc[q] is the number in bins q and above, so the
+// bounds below cost one load per (plane, q) instead of a pass over the
+// plane. Bins are shared-memory counters; the suffix sum is a warp scan,
+// each lane taking 5 adjacent bins.
+constexpr int kHistBins = 5 * 32;
+static_assert(NZC_Q <= kHistBins, "k_oq_hist bins");
+
+__device__ __forceinline__ int nonzero_count(const EncParams& P, int si, int p, int q)
+{
+    return P.nzc[((size_t)si * 3 + p) * NZC_Q + q];
+}
+
+__global__ void k_oq_hist(EncParams P)
+{
+    __shared__ int hist[kWarps][kHistBins];
+    __shared__ uint32_t qm[kWarps][64];   // QDiv multiplier at scan position i
+    __shared__ uint32_t qk[kWarps][64];   // its divisor | raster index << 16
+    const int si = (int)warp_index(), w = warp_in_block(), l = lane_id();
+    if (si >= P.g.total_slices) return;   // warp-uniform
+    if (P.est[si].overquant >= 0) return;
+    const int p = (int)blockIdx.y;
+    const ScanMajor c = slice_coeff(P, p, si);
+    const int nb = P.slices[si].mbs * P.g.bpm[p];
+    const uint8_t* scan = P.tables + TAB_SCAN;
+    const uint8_t* mat = plane_mat(P, p);
+    int* h = hist[w];
+    for (int b = l; b < kHistBins; b += 32) h[b] = 0;
+    for (int i = l; i < 64; i += 32) {
+        const int k = pr_ldg(scan + i);
+        QDiv qd;
+        qd.init(qm_at(mat, k, 1));   // the matrix entry itself
+        qm[w][i] = qd.m;
+        qk[w][i] = qd.d | ((uint32_t)k << 16);
+    }
+    __syncwarp();
+    const int lognb = pr_log2((uint32_t)nb), total = 63 * nb;
+    for (int pos = l; pos < total; pos += 32) {
+        const int i = 1 + (pos >> lognb), b = pos & (nb - 1);
+        const uint32_t dk = qk[w][i], d = dk & 0xffff, m = qm[w][i];
+        const uint32_t ax = (uint32_t)pr_abs((int)pr_ldg(c.p + (int)(dk >> 16) * c.n + b));
+        // nonzero_upto(v, d): QDiv's quotient is |v| / d for d >= 1
+        const int bin = d ? pr_min((int)(m ? __umulhi(ax, m) : ax), (int)NZ_ALWAYS)
+                          : (int)NZ_ALWAYS;
+        atomicAdd(&h[bin], 1);
+    }
+    __syncwarp();
+    // Suffix sums: lane l holds bins 5l .. 5l + 4.
+    int v[5], sum = 0;
+    for (int t = 4; t >= 0; t--) {
+        sum += h[5 * l + t];
+        v[t] = sum;
+    }
+    int above = sum;   // inclusive suffix scan of the lane totals
+    for (int o = 1; o < 32; o <<= 1) {
+        const int x = __shfl_down_sync(kFullMask, above, o);
+        if (l + o < 32) above += x;
+    }
+    above -= sum;   // bins of the lanes above this one
+    uint16_t* out = P.nzc + ((size_t)si * 3 + p) * NZC_Q;
+    for (int t = 0; t < 5; t++) {
+        const int q = 5 * l + t;
+        if (q < NZC_Q) out[q] = (uint16_t)(v[t] + above);
+    }
+}
+
 // Overquant pass over quantisers q0 .. q0 + n - 1, step 1: thread per
 // (slice, q) of the slices still searching. A q below 127 whose lower bound
 // (bound_plane) is over the slice budget cannot be the first to fit, so its
@@ -276,9 +346,13 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
         const SliceGeom s = P.slices[si];
         const int budget = g.bits_per_mb * s.mbs;
         int bound = P.qall[si] ? budget + 1 : (g.alpha_bits ? P.alpha_est[si] : 0);
-        for (int p = 0; p < 3 && bound <= budget; p++)
-            bound += bound_plane(slice_coeff(P, p, si), s.mbs * g.bpm[p], P.tables + TAB_SCAN,
-                                 plane_mat(P, p), q);
+        for (int p = 0; p < 3 && bound <= budget; p++) {
+            const int nb = s.mbs * g.bpm[p];
+            int dummy = 0;
+            const int dc = estimate_dcs(&dummy, slice_coeff(P, p, si), nb,
+                                        qm_at(plane_mat(P, p), 0, q));
+            bound += (dc + 3 * nonzero_count(P, si, p, q) + 7) & ~7;   // bound_plane
+        }
         if (bound > budget) {
             for (int p = 0; p < 3; p++) {
                 int* out = qest_slot(P, si, p, j);
@@ -308,9 +382,8 @@ __global__ void k_oq_bound_all(EncParams P, int q0, int n)
         const SliceGeom s = P.slices[si];
         const int budget = g.bits_per_mb * s.mbs;
         int bound = g.alpha_bits ? P.alpha_est[si] : 0;
-        for (int p = 0; p < 3 && bound <= budget; p++)
-            bound += bound_plane_upto(slice_coeff(P, p, si), s.mbs * g.bpm[p], P.tables + TAB_SCAN,
-                                      plane_mat(P, p), qtop);
+        for (int p = 0; p < 3 && bound <= budget; p++)   // bound_plane_upto
+            bound += (s.mbs * g.bpm[p] + 3 * nonzero_count(P, si, p, qtop) + 7) & ~7;
         all_over = bound > budget;
     }
     P.qall[si] = all_over;
@@ -812,6 +885,7 @@ void launch_estimate(const EncParams& p, cudaStream_t stream)
     const int first = g.max_quant + 1;
     const int n1 = pr_min(kOverquantPass, 129 - first);
     const int passes[2][2] = { { first, n1 }, { first + n1, 129 - first - n1 } };
+    if (n1 > 0) PR_LAUNCH(k_oq_hist, warp_grid(g.total_slices, 3), stream, p);
     for (int k = 0; k < 2; k++) {
         const int q0 = passes[k][0], n = passes[k][1];
         if (n <= 0) continue;

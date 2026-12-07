@@ -501,9 +501,11 @@ void test_coder_paths()
 
     uint8_t mat[64];
     for (int k = 0; k < 64; k++) mat[k] = (uint8_t)(4 + (k * 7) % 60);
+    mat[5] = 1;     // the extremes a byte allows
+    mat[60] = 255;
     uint32_t seed = 12345;
     auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
-    int layout_bad = 0, bound_bad = 0, upto_bad = 0, cases = 0;
+    int layout_bad = 0, bound_bad = 0, upto_bad = 0, nz_bad = 0, cases = 0;
     for (int bps : { 2, 4, 6, 8, 12, 16, 32 }) {
         const int n = bps <= 8 ? 8 : (bps <= 16 ? 16 : 32);   // slot size, as on the GPU
         for (int amp : { 0, 3, 40, 600, 9000, 32767 }) {
@@ -533,6 +535,18 @@ void test_coder_paths()
                 bound_bad += bound_plane(cs, bps, scan, mat, q) > est[q];
                 cases++;
             }
+            // nonzero_upto: one pass gives count_nonzero_ac at every q
+            {
+                int hist[NZ_ALWAYS + 1] = { 0 };
+                for (int i = 1; i < 64; i++)
+                    for (int b = 0; b < bps; b++)
+                        hist[nonzero_upto(cs.at(b, scan[i]), mat[scan[i]])]++;
+                int above = 0;
+                for (int q = NZ_ALWAYS; q >= 1; q--) {
+                    above += hist[q];
+                    if (q <= 128) nz_bad += above != count_nonzero_ac(cs, bps, scan, mat, q);
+                }
+            }
             for (int q = 1; q <= 128; q++) {
                 const int ub = bound_plane_upto(cs, bps, scan, mat, q);
                 for (int q2 = 1; q2 <= q; q2++) upto_bad += ub > est[q2];
@@ -542,6 +556,7 @@ void test_coder_paths()
     CHECK(layout_bad == 0, "block-major vs scan-major coder: %d of %d differ", layout_bad, cases);
     CHECK(bound_bad == 0, "bound_plane over the estimate: %d of %d", bound_bad, cases);
     CHECK(upto_bad == 0, "bound_plane_upto over an estimate: %d", upto_bad);
+    CHECK(nz_bad == 0, "nonzero_upto counts vs count_nonzero_ac: %d differ", nz_bad);
 }
 
 // submit/retrieve on the CPU backend: same packets as nvprores_encode, in

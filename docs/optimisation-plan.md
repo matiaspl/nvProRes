@@ -241,11 +241,13 @@ Benchmarking and tooling:
 
 1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
    upload rate (2026-12-06).
-2. Done: item 8 (with 13) on the encoder (2026-12-07). Next by the new
-   profile: the overquant bounds (`k_oq_bound*`, now ~0.35-0.45 ms of a
-   1080p frame: a histogram of each coefficient's last nonzero quantiser
-   would make them O(1) per q), and alpha (`k_alpha_est` +
-   alpha in `k_encode`, ~1 ms of a 2160p 4444 frame) as warp run coding.
+2. Done: item 8 (with 13) on the encoder (2026-12-07), then the overquant
+   bounds from a histogram of each coefficient's last nonzero quantiser
+   (2026-12-07, 0.38-0.58 → 0.03-0.11 ms per frame,
+   [benchmark](benchmarks/2026-12-07-rtx4000ada-oq-histogram.md)). Next
+   by the profile: the overquant estimates (`k_est_work`, about half of a
+   1080p frame) and alpha (`k_alpha_est` + alpha in `k_encode`, ~1 ms of
+   a 2160p 4444 frame) as warp run coding.
 3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
    (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.
