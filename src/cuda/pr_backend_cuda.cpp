@@ -488,6 +488,7 @@ public:
                       cudaMemcpyHostToDevice));
         CK(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device_));
         CK(cudaDeviceGetAttribute(&sm_threads_, cudaDevAttrMaxThreadsPerMultiProcessor, device_));
+        est_work_blocks_ = gpu::est_work_blocks_per_sm();
         // Slot 0 now, so running out of memory shows at create time; the
         // others when a frame first needs them.
         return slot(0) ? NVPRORES_OK : last_slot_error_;
@@ -639,7 +640,7 @@ private:
         cudaEvent_t input = nullptr;  // the input stream's work, waited on
         GraphCache core;
         gpu::EncParams params;
-        DevBuf est, qest, work, work_count, qall, nzc, alpha_est, nodes, slot, quant, size, row_size,
+        DevBuf est, qest, work, work_count, qall, oq_acc, oq_fit, nzc, alpha_est, nodes, slot, quant, size, row_size,
             row_start, result, packet;
         DevBuf coeff[3], planes[4];
         PinnedBuf res_host;
@@ -679,9 +680,11 @@ private:
         cudaStream_t s = S.stream.get();
         bool ok = S.est.ensure_zeroed(ns * sizeof(SliceEst), s) &&
                   S.qest.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
-                  S.work.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
-                  S.work_count.ensure(2 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
+                  S.work.ensure(ns * (gpu::QEST_SLOTS + gpu::OQ_COARSE_MAX) * sizeof(int)) &&
+                  S.work_count.ensure(8 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
                   S.alpha_est.ensure(ns * sizeof(int)) &&
+                  S.oq_acc.ensure(ns * gpu::QEST_SLOTS * sizeof(unsigned)) &&
+                  S.oq_fit.ensure(ns * sizeof(int)) &&
                   S.nzc.ensure(ns * 3 * gpu::NZC_Q * sizeof(uint16_t)) &&
                   S.nodes.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) *
                                  TRELLIS_WIDTH * sizeof(TrellisNode)) &&
@@ -717,10 +720,12 @@ private:
         P.work = S.work.as<int>();
         P.work_count = S.work_count.as<int>();
         P.qall = S.qall.as<int>();
+        P.oq_acc = S.oq_acc.as<unsigned>();
+        P.oq_fit = S.oq_fit.as<int>();
         P.nzc = S.nzc.as<uint16_t>();
-        // 12 blocks of 4 warps per SM and plane: 48 warps, full occupancy
-        // on sm_89 (warp per work item).
-        P.work_blocks = 12 * (sms_ > 0 ? sms_ : 1);
+        // k_est_work: the blocks the device runs at once, so its tasks go
+        // in list order.
+        P.work_blocks = est_work_blocks_ * (sms_ > 0 ? sms_ : 1);
         P.serial_threads = serial_threads();
         P.alpha_est = S.alpha_est.as<int>();
         P.nodes = S.nodes.as<TrellisNode>();
@@ -793,6 +798,7 @@ private:
     int device_;
     int depth_;
     int sms_ = 0;
+    int est_work_blocks_ = 1;   // gpu::est_work_blocks_per_sm()
     int sm_threads_ = 0;
     // From this many threads of per-thread estimates on, the GPU is full
     // enough that they beat a warp per estimate (gpu::EncParams).

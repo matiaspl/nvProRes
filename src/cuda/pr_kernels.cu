@@ -57,6 +57,10 @@ namespace gpu {
 namespace {
 
 constexpr int kThreads = 128;
+// The overquant estimates run a thread per estimate only from this many
+// times P.serial_threads estimates (the device's resident threads): below
+// that, skipping makes the warp form faster.
+constexpr long long kThreadListFactor = 2;
 // Quantisers per overquant pass (<= QEST_SLOTS).
 constexpr int kOverquantPass = OVERQUANT_PASS;
 
@@ -224,8 +228,8 @@ __device__ __forceinline__ void est_plane_thread(const EncParams& P, int si, int
     out[1] = error;
 }
 
-__device__ __forceinline__ void est_plane_warp(const EncParams& P, WarpQTable& t, int si, int p,
-                                               int q0, int j)
+__device__ __forceinline__ int est_plane_warp(const EncParams& P, WarpQTable& t, int si, int p,
+                                              int q0, int j)
 {
     const SliceGeom s = P.slices[si];
     const uint8_t* mat = plane_mat(P, p);
@@ -239,6 +243,7 @@ __device__ __forceinline__ void est_plane_warp(const EncParams& P, WarpQTable& t
         out[1] = error;
     }
     __syncwarp();   // t is reused
+    return bits;
 }
 
 // Every (slice, plane) at quantisers q0 .. q0 + n - 1. Thread per estimate;
@@ -336,13 +341,22 @@ __global__ void k_oq_hist(EncParams P)
 // bits are recorded as "too many" without an estimate. The other quantisers
 // go to work list `list` for k_est_work; q = 127 and 128 always do, since a
 // slice where nothing fits takes their values. Dense work lists keep every
-// lane of a warp busy with a real estimate.
+// lane of a warp busy with a real estimate. A warp takes 32 consecutive
+// quantisers of one slice (slots jb * 32 .. jb * 32 + 31), warps go
+// slice-major within a block of 32 slots and block after block: the list
+// keeps a slice's neighbouring quantisers together (they share
+// coefficient loads in k_est_work) and comes roughly in order of q, so
+// k_est_work reaches each slice's first fit early and skips the
+// quantisers above it.
 __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
 {
     const EncGeom& g = P.g;
     const unsigned i = thread_index();
-    const int si = (int)(i / (unsigned)n), j = (int)(i - (unsigned)si * (unsigned)n);
-    if (si >= g.total_slices) return;
+    const unsigned ns = (unsigned)g.total_slices, rest = i >> 5;
+    const int jb = (int)(rest / ns), si = (int)(rest - (unsigned)jb * ns);
+    const int j = jb * 32 + (int)(i & 31);
+    if (jb * 32 >= n) return;   // past the last block (warp-uniform)
+    if (j >= n) return;
     if (P.est[si].overquant >= 0) return;
     const int q = q0 + j;
     if (q < 127) {
@@ -365,8 +379,21 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
             return;
         }
     }
-    const int k = atomicAdd(&P.work_count[list], 1);
-    P.work[k] = si * QEST_SLOTS + j;
+    P.oq_acc[si * QEST_SLOTS + j] = 0;
+    // Every OQ_COARSE-th quantiser goes first: its fits cap the others.
+    // Not in a short pass (the first one, OVERQUANT_PASS quantisers) whose
+    // list may be long enough for the per-thread form: that form does not
+    // skip, and coarse items break up the slices' runs of neighbouring
+    // quantisers that its threads share loads on (2160p synthetic list 1.31
+    // -> 1.37 ms).
+    const bool coarse = n > 2 * OVERQUANT_PASS ||
+                        (long long)g.total_slices * n * 3 < kThreadListFactor * P.serial_threads;
+    if (coarse && j % OQ_COARSE == OQ_COARSE - 1) {
+        P.work[atomicAdd(&P.work_count[4 * list], 1)] = si * QEST_SLOTS + j;
+    } else {
+        const int k = atomicAdd(&P.work_count[4 * list + 1], 1);
+        P.work[g.total_slices * OQ_COARSE_MAX + k] = si * QEST_SLOTS + j;
+    }
 }
 
 // Step 0, thread per slice: when even the bound for all quantisers of the
@@ -390,27 +417,114 @@ __global__ void k_oq_bound_all(EncParams P, int q0, int n)
         all_over = bound > budget;
     }
     P.qall[si] = all_over;
+    P.oq_fit[si] = QEST_SLOTS;   // no fit known yet
 }
 
-// Step 2: the plane estimates of the work list, grid-stride, a thread or
-// a warp per item depending on the list's length (est_plane_thread).
-// grid.y = plane.
+// Step 2: the plane estimates of the work list. Per warp unless the list
+// is longer than the device runs at once. Warps take tasks in list order from a counter
+// (P.work_count[4 * list + 2]): chunks of 32 items, plane 0 of the chunk's
+// items, then plane 1, then plane 2, so neighbouring warps estimate the
+// same plane of neighbouring items (mostly one slice), the low quantisers
+// come first, and uneven tasks (luma takes twice as long as 4:2:2 chroma)
+// balance out. The last of an item's three planes to finish checks
+// whether the slice fits at that quantiser and lowers P.oq_fit; an item
+// above a known fit is skipped, since k_overquant stops at the first fit
+// and never reads it. Whatever the timing, only estimates that cannot
+// matter are skipped, so the result is the same. The coarse items (every
+// OQ_COARSE-th quantiser) come first so that most fits are known early.
+__device__ __forceinline__ bool oq_skip(const EncParams& P, int si, int j)
+{
+    return j > __ldcg(P.oq_fit + si);
+}
+
+// After plane estimate (si, j) of `bits`: add it to the item's sum. The
+// sum and the count of planes share one word (count from bit
+// OQ_ACC_COUNT), so the last of the three gets the whole sum from its
+// atomic, with no fence and no load, and compares it with the budget.
+enum { OQ_ACC_COUNT = 26 };
+
+__device__ __forceinline__ void oq_plane_done(const EncParams& P, int si, int j, int q, int bits)
+{
+    const unsigned add = (1u << OQ_ACC_COUNT) + (unsigned)pr_min(bits, (1 << 24) - 1);
+    const unsigned acc = atomicAdd(&P.oq_acc[si * QEST_SLOTS + j], add) + add;
+    if ((acc >> OQ_ACC_COUNT) != 3) return;
+    const EncGeom& g = P.g;
+    const int total = (int)(acc & ((1u << OQ_ACC_COUNT) - 1)) + (g.alpha_bits ? P.alpha_est[si] : 0);
+    if (q == 128 || total <= g.bits_per_mb * P.slices[si].mbs) atomicMin(&P.oq_fit[si], j);
+}
+
+// Task t of the list: chunks of 32 items (plane 0 of each, then plane 1,
+// then plane 2), the coarse items' chunks first (tc tasks).
+__device__ __forceinline__ bool oq_task(const int* coarse, int cc, const int* fine, int cf, int tc,
+                                        int t, int* w, int* p)
+{
+    const int* list = coarse;
+    int n = cc;
+    if (t >= tc) {
+        t -= tc;
+        list = fine;
+        n = cf;
+    }
+    const int grp = t >> 5, k = (grp / 3) * 32 + (t & 31);
+    *p = grp % 3;
+    if (k >= n) return false;
+    *w = list[k];
+    return true;
+}
+
+struct OqList {
+    const int* coarse;
+    const int* fine;
+    int cc, cf, tc, tasks;
+    int* next;
+    bool threads;   // the per-thread form
+
+    __device__ __forceinline__ void init(const EncParams& P, int list)
+    {
+        cc = *(volatile int*)&P.work_count[4 * list];
+        cf = *(volatile int*)&P.work_count[4 * list + 1];
+        coarse = P.work;
+        fine = P.work + P.g.total_slices * OQ_COARSE_MAX;
+        next = &P.work_count[4 * list + 2];
+        tc = ((cc + 31) & ~31) * 3;
+        tasks = tc + ((cf + 31) & ~31) * 3;
+        threads = (long long)(cc + cf) * 3 >= kThreadListFactor * P.serial_threads;
+    }
+};
+
+// grid (work_blocks, 3). Per thread, for lists longer than the device runs
+// at once, where little can be skipped: grid.y = plane, grid-stride over
+// the list (coarse items, then the rest), no fit tracking. Variants with
+// skipping, one task order for all planes, or the counter were 20-45%
+// slower on a 2160p list of 47,500 items (1.31 ms). Per warp: the
+// grid.y = 0 blocks only, each warp taking a task from the counter when it
+// is free (fetching the next one ahead claimed tasks before their fits
+// were known: 1080p clean 0.32 -> 0.36 ms).
 __global__ void k_est_work(EncParams P, int q0, int list)
 {
     __shared__ WarpQTable tab[kWarps];
-    const int count = *(volatile int*)&P.work_count[list];
-    const int p = (int)blockIdx.y;
-    if ((long long)count * 3 >= P.serial_threads) {
-        for (int t = (int)thread_index(); t < count; t += (int)(gridDim.x * blockDim.x)) {
-            const int w = P.work[t];
+    OqList L;
+    L.init(P, list);
+    if (L.threads) {
+        const int n = L.cc + L.cf, p = (int)blockIdx.y;
+        for (int t = (int)thread_index(); t < n; t += (int)(gridDim.x * blockDim.x)) {
+            const int w = t < L.cc ? L.coarse[t] : L.fine[t - L.cc];
             est_plane_thread(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
         }
         return;
     }
-    const int stride = (int)(gridDim.x * kWarps);
-    for (int t = (int)warp_index(); t < count; t += stride) {
-        const int w = P.work[t];
-        est_plane_warp(P, tab[warp_in_block()], w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
+    if (blockIdx.y) return;
+    const int l = lane_id();
+    for (;;) {
+        const int t = __shfl_sync(kFullMask, l == 0 ? atomicAdd(L.next, 1) : 0, 0);
+        if (t >= L.tasks) return;
+        int w, p;
+        if (!oq_task(L.coarse, L.cc, L.fine, L.cf, L.tc, t, &w, &p)) continue;
+        const int si = w / QEST_SLOTS, j = w % QEST_SLOTS;
+        // one read for the warp, so the decision is uniform
+        if (__shfl_sync(kFullMask, l == 0 ? (int)oq_skip(P, si, j) : 0, 0)) continue;
+        const int bits = est_plane_warp(P, tab[warp_in_block()], si, p, q0, j);
+        if (l == 0) oq_plane_done(P, si, j, q0 + j, bits);
     }
 }
 
@@ -439,7 +553,8 @@ __global__ void k_est_q(EncParams P)
     const EncGeom& g = P.g;
     const int si = (int)thread_index();
     if (si >= g.total_slices) return;
-    if (si == 0) P.work_count[0] = P.work_count[1] = 0;
+    if (si == 0)
+        for (int k = 0; k < 8; k++) P.work_count[k] = 0;
     const SliceGeom s = P.slices[si];
     SliceEst& e = P.est[si];
     const int alpha = g.alpha_bits ? P.alpha_est[si] : 0;
@@ -856,6 +971,13 @@ void launch_force_sizes(const EncParams& p, cudaStream_t stream)
     PR_LAUNCH(k_force_sizes, warp_grid(p.g.total_slices, 3), stream, p);
 }
 
+int est_work_blocks_per_sm()
+{
+    int n = 0;
+    const cudaError_t e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k_est_work, kThreads, 0);
+    return e == cudaSuccess && n > 0 ? n : 1;
+}
+
 void launch_estimate(const EncParams& p, cudaStream_t stream)
 {
     const EncGeom& g = p.g;
@@ -881,10 +1003,12 @@ void launch_estimate(const EncParams& p, cudaStream_t stream)
         if (n <= 0) continue;
         const long long items = (long long)g.total_slices * n;
         PR_LAUNCH(k_oq_bound_all, pr_grid(g.total_slices), stream, p, q0, n);
-        PR_LAUNCH(k_oq_bound, pr_grid(items), stream, p, q0, n, k);
-        // Enough blocks to fill the device; each warp loops over the list.
-        const long long blocks = pr_min(p.work_blocks, (int)((items + kWarps - 1) / kWarps));
-        PR_LAUNCH(k_est_work, dim3((unsigned)blocks, 3), stream, p, q0, k);
+        PR_LAUNCH(k_oq_bound, pr_grid((long long)g.total_slices * ((n + 31) & ~31)), stream, p,
+                  q0, n, k);
+        // The blocks the device runs at once; their warps take tasks from
+        // the list's counter until it runs out.
+        PR_LAUNCH(k_est_work, dim3((unsigned)pr_min((long long)p.work_blocks, (items * 3 + kWarps - 1) / kWarps), 3),
+                  stream, p, q0, k);
         PR_LAUNCH(k_overquant, pr_grid(g.total_slices), stream, p, q0, n);
     }
 }

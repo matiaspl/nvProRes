@@ -246,9 +246,12 @@ Benchmarking and tooling:
    (2026-12-07, 0.38-0.58 → 0.03-0.11 ms per frame,
    [benchmark](benchmarks/2026-12-07-rtx4000ada-oq-histogram.md)), then
    alpha by a warp per slice (2026-12-07,
-   [benchmark](benchmarks/2026-12-07-rtx4000ada-warp-alpha.md)). Next by
-   the profile: the overquant estimates (`k_est_work`, about half of a
-   1080p frame).
+   [benchmark](benchmarks/2026-12-07-rtx4000ada-warp-alpha.md)), then
+   skipping overquant estimates above each slice's first fit (2026-12-07,
+   [benchmark](benchmarks/2026-12-07-rtx4000ada-oq-skip.md)). What remains
+   is estimates that cannot be skipped. A cheaper estimate (a tighter
+   bound, or several quantisers per coefficient walk) would be the next
+   step.
 3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
    (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.
