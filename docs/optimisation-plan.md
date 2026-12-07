@@ -19,7 +19,7 @@ The CPU backend is a go/no-go reference for testing the CUDA path, not a
 product: it is not benchmarked or optimised here. Shared-code changes only
 need to keep it correct.
 
-Legend: **[x]** done, **[~]** partly done or done differently, **[ ]** open.
+Legend: **[x]** done, **[~]** partly done or done differently, **[-]** dropped, **[ ]** open.
 
 ## What the hardware changed
 
@@ -78,11 +78,18 @@ now matter more for end-to-end speed.
 10. [~] **Parallel trellis.** Done without warps (PR #4): one launch per
     slice column, thread per (row, quantiser), tie-breaking preserved;
     0.39 → 0.03 ms at 1080p. Nothing more needed.
-11. [ ] **Fused decoder stages** (entropy decode into shared memory, IDCT
-    across the block). Saves ~37 MB of coefficient traffic per 1080p frame.
-    The decoder has not been profiled yet; do that first.
-12. [ ] **Faster bit reader** (stage the slice in shared memory, 32-bit
-    words, `__byte_perm`, `__funnelshift_l`). Decoder, after a profile.
+11. [-] **Fused decoder stages** (entropy decode into shared memory, IDCT
+    across the block). Not worth it, from the profile (item 21): the IDCT
+    takes 0.06 ms of a clean 1080p frame and the entropy decoder 0.6 ms,
+    and the coefficient traffic fusion would save is a fraction of the
+    first. The entropy decoder is latency-bound (one thread per slice
+    plane), which frames in flight hide (item 18).
+12. [x] **Faster bit reader.** On the GPU the reader refills whole aligned
+    32-bit words (`__ldg`, `__byte_perm`) and keeps at least 33 bits, instead
+    of one byte at a time; the CPU path is unchanged. Entropy decode of a
+    clean 1080p frame 0.98 → 0.62 ms, FFmpeg decode 455 → 552 fps (`782ab81`).
+    Staging the slice in shared memory was not needed: the loads are now
+    few and aligned.
 13. [ ] **Encoder output in 32-bit words** in shared memory, copied out
     coalesced. Goes with item 8.
 14. [ ] **Keep coefficients in L2** (`cudaAccessPolicyWindow`). The RTX 4000
@@ -116,9 +123,13 @@ wrapper test).
     `receive_packet` with `-frames_in_flight` (default 3) and copies each
     packet once instead of twice; through FFmpeg the gain is up to +30% at
     1080p and nothing at 2160p, where FFmpeg's own input path sets the pace
-    (see item 30). Decoder: not started (its planes persist between frames for
-    damaged slices, and its host-side layout is per decoder, so slots need
-    their own design).
+    (see item 30). Decoder: done (`676a225`). `nvprores_decode_submit` /
+    `_retrieve` / `_pending` and `nvprores_decoder_set_queue_depth`; one
+    slot per frame in flight (stream, buffers, persistent planes, graph),
+    synchronous decode uses slot 0, so damaged slices behave as before. The
+    FFmpeg decoder uses `receive_frame` with `-frames_in_flight` (default
+    3). Library decode to pageable memory with 3 in flight: 1080p ~1420-1510
+    fps against ~590 one at a time.
 
 ## New items from the GPU runs
 
@@ -137,15 +148,29 @@ Host and FFmpeg wrapper:
     Not done, on purpose:
     `cudaHostRegister` on the encoder's input frames. Upstream pools own
     those buffers and free them without telling the encoder, so it cannot
-    unregister them in time; item 20 covers pageable input instead. Still
-    open: a custom `get_buffer2` in the decoder (with the decoder round).
+    unregister them in time; item 20 covers pageable input instead.
+    Decoder: no custom `get_buffer2`. FFmpeg's frames are pageable, and the
+    driver's copy into them at retrieve already beats our own staging (item
+    20), so page-locking them would gain little at the cost of the same
+    ownership problem. Still open: decoding into CUDA frames
+    (`hw_frames_ctx`), for pipelines that stay on the GPU.
 20. [~] **Multi-threaded staging copies.** Done for the encoder, then
     superseded by item 32: the CUDA driver's own staging of pageable
     images is faster still, so the encoder's staging and thread pool are
-    gone. The decoder's download copy is still one thread through
-    page-locked staging; try the driver's copy there too (item 21).
-21. [ ] **Decode on clean sources** is level with FFmpeg's SIMD decoder and
-    looks transfer-bound; profile it, then apply 18-20 to decode.
+    gone. The decoder's download now goes the same way: a pageable output
+    image is copied by the driver at retrieve (a copy to pageable memory
+    blocks the host until the stream is done). Against the library's
+    staging, at 1 → 3 frames in flight: 1080p 540 → 1026-1043 became 596 →
+    1472-1511 fps, 2160p HQ 178-180 → 241-256 became 259 → 413-429, 2160p
+    4444 42 → 56 became 84-85 → 152-154.
+21. [x] **Decode on clean sources** was level with FFmpeg's SIMD decoder.
+    Profiled (`nsys --cuda-graph-trace=node`, clean 1080p HQ): the entropy
+    decoder took 0.98 ms per frame and the IDCT 0.06 ms; one thread per
+    slice plane leaves most of the GPU idle, so the decoder was
+    latency-bound, not transfer-bound. Items 12, 18 and 20 for the decoder
+    followed. Through FFmpeg, clean 1080p HQ decodes at 3478 fps against
+    1644 before and 1818 for `prores` with SIMD
+    ([decoder benchmark](benchmarks/2026-12-07-rtx4000ada-decoder.md)).
 22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
     137 fps (pageable) to 251 fps (page-locked) with 3 frames in flight.
     Through FFmpeg, clean 4444 + alpha from CUDA frames runs at FFmpeg's own
@@ -155,7 +180,8 @@ Host and FFmpeg wrapper:
 Benchmarking and tooling:
 
 23. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
-    4444 noisy case failed on a full `/dev/shm`) and clean up between cases.
+    4444 noisy case failed on a full `/dev/shm`, again on 2026-12-07 with
+    leftover files there) and clean up between cases.
 24. [ ] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
     so host-bound and GPU-bound cases are told apart in every report.
 25. [ ] Repeat the library bench and report the spread.
@@ -209,5 +235,6 @@ Benchmarking and tooling:
 2. Item 8 (with 13) on the encoder, verified on the GPU. Through FFmpeg the
    encoder is host-bound at 2160p, so this pays off in the library API and
    with CUDA frames first.
-3. Profile the decoder, then 11-12 and 21.
+3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
+   (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.
