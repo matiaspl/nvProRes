@@ -195,7 +195,7 @@ Benchmarking and tooling:
     reading by memory traffic; more copy threads did not help. Pageable
     images now go to `cudaMemcpy2DAsync` as they are, and the driver
     stages them faster: 1080p HQ 274 → 380-420 fps, 2160p HQ clean 60 →
-    90 (FFmpeg alone: 93), library pageable rows up 4-25%. A library
+    90 (FFmpeg alone: 93), library pageable rows up 3-24%. A library
     thread for the copy, so submit returns at once, was slower on 4 vCPUs
     (334-373 against 434-443 fps) and was not kept. Host frames still
     reach only 52-58% of FFmpeg alone at 1080p; uploading with `hwupload`
