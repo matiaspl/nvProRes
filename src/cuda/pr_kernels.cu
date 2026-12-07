@@ -32,8 +32,8 @@
  *   k_row_sizes     sum of slice sizes per MB row           thread / MB row
  *   k_layout        row offsets, frame/picture headers      1 thread
  *   k_encode        slice offset, slice table entry,
- *                   entropy coding into the final packet    warp / (slice, DCT plane)
- *   k_encode_alpha  alpha run coding                        thread / slice
+ *                   entropy coding into the final packet    warp / (slice, DCT plane),
+ *                                                           alpha: thread / slice
  *   k_copy_out      frame -> caller buffer or mapped host   thread / 16 bytes
  *
  * Decoder pipeline:
@@ -569,17 +569,41 @@ __device__ __forceinline__ bool encode_skipped(const EncParams& P)
     return P.result[1] != 0 || P.result[0] > P.capacity;
 }
 
-// DCT planes, warp per (slice, plane); grid.y = plane (0-2). The plane-0
-// warp also writes the slice header and the slice's size table entry.
+// The alpha plane of slice si, by one thread (the serial run coder).
+__device__ __forceinline__ void encode_alpha_slice(const EncParams& P, int si)
+{
+    const EncGeom& g = P.g;
+    const SliceGeom s = P.slices[si];
+    int pb[4] = { 0, 0, 0, 0 };
+    for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
+    uint8_t* out = P.dst + slice_offset(P, si) + slice_header_size(g) + pb[0] + pb[1] + pb[2];
+    BitWriter bw;
+    bw.init(out, (uint32_t)pb[3]);
+    AlphaFetch af;
+    af.init(g, alpha_view(P), s);
+    encode_alpha(bw, s.mbs * 256, g.alpha_bits, af);
+    if (bw.over || bw.pos != (uint32_t)pb[3]) atomicOr(&P.result[2], 1u);
+}
+
+// grid.y = plane. DCT planes (0-2): warp per slice; the plane-0 warp also
+// writes the slice header and the slice's size table entry. Alpha (3):
+// thread per slice, in the same launch (the grid has more blocks than
+// alpha needs). Putting alpha first in the grid cut a single frame's
+// latency but lost throughput with frames in flight.
 __global__ void k_encode(EncParams P)
 {
     __shared__ WarpQTable tab[kWarps];
     __shared__ WarpRing ring[kWarps];
     const EncGeom& g = P.g;
-    const int si = (int)warp_index();
     const int p = (int)blockIdx.y;
-    if (si >= g.total_slices) return;
     if (encode_skipped(P)) return;
+    if (p == 3) {
+        const int si = (int)thread_index();
+        if (si < g.total_slices) encode_alpha_slice(P, si);
+        return;
+    }
+    const int si = (int)warp_index();
+    if (si >= g.total_slices) return;
     const SliceGeom s = P.slices[si];
     int pb[4] = { 0, 0, 0, 0 };
     for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
@@ -599,25 +623,6 @@ __global__ void k_encode(EncParams P)
                                              slice_coeff(P, p, si), s.mbs * g.bpm[p], t, mat,
                                              P.quant[si]);
     if (lane_id() == 0 && bytes != (uint32_t)pb[p]) atomicOr(&P.result[2], 1u);
-}
-
-// The alpha plane, thread per slice (the serial run coder).
-__global__ void k_encode_alpha(EncParams P)
-{
-    const EncGeom& g = P.g;
-    const int si = (int)thread_index();
-    if (si >= g.total_slices) return;
-    if (encode_skipped(P)) return;
-    const SliceGeom s = P.slices[si];
-    int pb[4] = { 0, 0, 0, 0 };
-    for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
-    uint8_t* out = P.dst + slice_offset(P, si) + slice_header_size(g) + pb[0] + pb[1] + pb[2];
-    BitWriter bw;
-    bw.init(out, (uint32_t)pb[3]);
-    AlphaFetch af;
-    af.init(g, alpha_view(P), s);
-    encode_alpha(bw, s.mbs * 256, g.alpha_bits, af);
-    if (bw.over || bw.pos != (uint32_t)pb[3]) atomicOr(&P.result[2], 1u);
 }
 
 // Copies the coded frame (result[0] bytes) to dst, unless coding failed or
@@ -842,8 +847,7 @@ void launch_layout(const EncParams& p, cudaStream_t stream)
 
 void launch_encode(const EncParams& p, cudaStream_t stream)
 {
-    PR_LAUNCH(k_encode, warp_grid(p.g.total_slices, 3), stream, p);
-    if (p.g.num_planes > 3) PR_LAUNCH(k_encode_alpha, pr_grid(p.g.total_slices), stream, p);
+    PR_LAUNCH(k_encode, warp_grid(p.g.total_slices, (unsigned)p.g.num_planes), stream, p);
 }
 
 void launch_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_t dst_cap,
