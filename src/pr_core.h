@@ -210,12 +210,33 @@ struct BitReader {
     }
     PR_HD void refill()
     {
+#ifdef __CUDA_ARCH__
+        // Device: keep at least 33 bits (all show32 and get need), loading
+        // whole aligned 32-bit words where possible. A byte at a time made
+        // the entropy decoder's serial chain, one thread per slice plane,
+        // several loads per codeword long.
+        while (cbits <= 32) {
+            const uint8_t* p = buf + next;
+            if (next + 4 <= size && ((uintptr_t)p & 3) == 0) {
+                uint32_t w = __byte_perm(__ldg(reinterpret_cast<const uint32_t*>(p)), 0, 0x0123);
+                cache |= (uint64_t)w << (32 - cbits);
+                next += 4;
+                cbits += 32;
+            } else {
+                uint64_t byte = next < size ? pr_ldg(p) : 0;
+                next++;
+                cache |= byte << (56 - cbits);
+                cbits += 8;
+            }
+        }
+#else
         while (cbits <= 56) {
             uint64_t byte = next < size ? pr_ldg(buf + next) : 0;
             next++;
             cache |= byte << (56 - cbits);
             cbits += 8;
         }
+#endif
     }
     PR_HD uint32_t show32() const { return (uint32_t)(cache >> 32); }
     PR_HD void skip(int n)

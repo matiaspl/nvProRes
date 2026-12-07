@@ -61,6 +61,7 @@ for every test:
 | FFmpeg wrapper (`prores_cuda` encoder and decoder) | done, see `ffmpeg/` |
 | CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
 | Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames incl. 4444 + alpha) | done, verified on an RTX 4000 Ada |
+| Decoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`) | done, verified on an RTX 4000 Ada |
 
 ### What has been verified, and how
 
@@ -95,6 +96,9 @@ Point-in-time measurements, each tied to a commit and a machine:
 - [2026-12-07, RTX 4000 Ada, host frames](docs/benchmarks/2026-12-07-rtx4000ada-host-frames.md):
   pageable images copied by the CUDA driver instead of the library's
   staging; host frames through FFmpeg 1080p HQ 274 → 380-420 fps
+- [2026-12-07, RTX 4000 Ada, decoder](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md):
+  faster bit reader, frames in flight and the driver's copy for decoding;
+  FFmpeg decode of clean 1080p HQ 1644 → 3478 fps (`prores` SIMD: 1818)
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -182,8 +186,8 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   Pass host images and packets in such memory with `NVPRORES_MEMORY_HOST`
   and the CUDA backend transfers them by DMA directly. Memory from
   `cudaHostAlloc` or `cudaHostRegister` works the same way. Ordinary host
-  memory still works, but costs an extra CPU copy (images to encode are
-  staged by the CUDA driver; packets to decode and decoded images by the
+  memory still works, but costs an extra CPU copy (images to encode and
+  decoded images are staged by the CUDA driver; packets to decode by the
   library).
 
 `nvprores_encode` and `nvprores_decode` are synchronous: the packet or
@@ -222,6 +226,24 @@ while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
   `nvprores_encoder_set_input_stream` makes the encoder wait for that
   stream on the GPU. `nvprores_device_of_pointer` tells which device owns a
   pointer.
+
+The decoder has the same pattern: `nvprores_decoder_set_queue_depth` (1-8,
+while nothing is queued), then `nvprores_decode_submit(dec, pkt, size,
+&out_img, opaque)`, `nvprores_decode_retrieve(dec, wait, &opaque)` and
+`nvprores_decode_pending`.
+
+- Frames come back in submission order, each into the image given to its
+  submit. The packet and the image must stay valid until the frame is
+  retrieved; give each frame in flight its own image.
+- `retrieve` returns the frame's own result (`NVPRORES_ERR_SLICE_ERRORS`
+  for damaged slices, which keep what an earlier frame left there), and
+  `nvprores_decode` is refused while frames are queued.
+- The CUDA decoder has one slot per frame in flight (stream, buffers,
+  graph). Its entropy decoder runs one thread per slice plane, which leaves
+  most of the GPU idle for a single frame, so 1080p decodes about 2.4x
+  faster with 3 in flight. A decoded image in ordinary host memory is
+  copied by the driver during `retrieve`. The CPU backend decodes during
+  submit.
 
 An encoder or decoder object must not be used from two threads at once.
 Separate objects are independent.
@@ -269,6 +291,8 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   the GPU busy, and 3 for host frames, which are limited by the copy to the
   GPU on FFmpeg's encoder thread. Each frame costs GPU memory: about 30 MB
   at 1080p HQ, 130 MB at 2160p 4444 + alpha.
+- The decoder also has `-frames_in_flight` (1-8, default 3): frames come out
+  that many packets late, and the GPU decodes them together.
 - Host frames are copied to the GPU on FFmpeg's encoder thread. From a host
   source it is faster to upload first (`-vf format=<source format>,hwupload`
   as below), which moves that copy to FFmpeg's filter thread: 1080p HQ
@@ -379,10 +403,11 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   buffer (device memory or mapped page-locked host memory). There is no
   round trip between layout and entropy coding. A second wait happens only
   when the device packet buffer is too small: it grows, and the frame is
-  coded again. Images to encode in ordinary (pageable) memory are copied
-  by the CUDA driver, which stages them faster than the library's own
-  staging did; decode transfers go through page-locked staging in bands,
-  so the CPU copy of one band overlaps the DMA of the next.
+  coded again. Images in ordinary (pageable) memory, to encode or decoded,
+  are copied by the CUDA driver, which stages them faster than the
+  library's own staging did; packets to decode go through page-locked
+  staging in chunks, so the CPU copy of one chunk overlaps the DMA of the
+  next.
 - **Rate control, measured on hardware.** `prores_ks` walks the quantisers
   above the profile's range (overquant) one by one until a slice fits its
   budget, and when none fits it stops at 128. Profiled on an RTX 4000 Ada,
@@ -427,9 +452,12 @@ which happens on noisy 10-bit content. This library reproduces the C version.
     (roughly 0.35 ms on the RTX 4000 Ada), and each rate-control pass waits
     for its slowest one;
   - row offsets are a single-thread prefix sum over macroblock rows;
-  - entropy decode is one thread per slice plane;
-  - one frame at a time: each call waits for its frame, so the transfers
-    and kernels of consecutive frames do not overlap.
+  - entropy decode is one thread per slice plane (0.6 ms of a clean 1080p
+    frame, against 0.06 ms for the IDCT); frames in flight hide it, but
+    one frame at a time is latency-bound;
+  - synchronous calls (`nvprores_encode`, `nvprores_decode`) wait for
+    their frame, so consecutive frames overlap only through
+    submit/retrieve.
 
 ## Licence
 

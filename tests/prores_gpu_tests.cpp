@@ -354,6 +354,87 @@ void async_pass(const Case& c, NvProResEncodeParams p, const std::vector<std::ve
     }
 }
 
+// Decode frames in flight (nvprores_decode_submit/retrieve): every frame
+// must match the CPU decoder's, in order, for several depths, blocking and
+// polled, into host and device memory; more frames than slots.
+void decode_async_pass(const Case& c, const std::vector<std::vector<uint8_t>>& pkts)
+{
+    const int npkt = (int)pkts.size();
+    if (!npkt) return;
+    const int frames = std::max(npkt, 9);
+    const int of = fmt_444(c.format) ? NVPRORES_FMT_YUVA444P12 : NVPRORES_FMT_YUV422P10;
+    int e = 0;
+    NvProResDecoder* dcpu = nvprores_decoder_create(NVPRORES_BACKEND_CPU, 0, 0, &e);
+    std::vector<std::vector<uint8_t>> refs;
+    for (int i = 0; i < npkt; i++) refs.push_back(decode_one(dcpu, pkts[i], of, c.w, c.h, &e));
+    nvprores_decoder_destroy(dcpu);
+    struct Mode {
+        int depth;
+        bool device, poll;
+    };
+    for (Mode m : { Mode{ 1, false, false }, Mode{ 3, false, true }, Mode{ 4, false, false },
+                    Mode{ 3, true, true } }) {
+        NvProResDecoder* dec = nvprores_decoder_create(NVPRORES_BACKEND_CUDA, 0, 0, &e);
+        EXPECT(dec && nvprores_decoder_set_queue_depth(dec, m.depth) == 0, "decode depth %d: create",
+               m.depth);
+        if (!dec) continue;
+        // one output per frame, kept to the end
+        std::vector<std::vector<uint8_t>> outs(frames);
+        std::vector<DeviceImage> dev(frames);
+        std::vector<NvProResImage> imgs(frames);
+        bool ok = true;
+        for (int f = 0; f < frames && ok; f++) {
+            outs[f].assign(refs[0].size(), 0x5A);
+            nvprores_image_fill(&imgs[f], of, c.w, c.h, outs[f].data(), NVPRORES_MEMORY_HOST);
+            if (m.device) {
+                ok = dev[f].init(imgs[f]);
+                if (ok) imgs[f] = dev[f].img;
+            }
+        }
+        EXPECT(ok, "decode async: device alloc failed");
+        int next = 0, got = 0, not_ready = 0, bad = 0;
+        while (ok && got < frames) {
+            while (next < frames && nvprores_decode_pending(dec) < m.depth) {
+                const std::vector<uint8_t>& pk = pkts[next % npkt];
+                e = nvprores_decode_submit(dec, pk.data(), pk.size(), &imgs[next],
+                                           (void*)(intptr_t)(next + 1));
+                EXPECT(e == 0, "decode depth %d: submit %d: %d", m.depth, next, e);
+                if (e) { ok = false; break; }
+                next++;
+            }
+            if (!ok) break;
+            if (next < frames) {
+                const std::vector<uint8_t>& pk = pkts[0];
+                e = nvprores_decode_submit(dec, pk.data(), pk.size(), &imgs[0], nullptr);
+                EXPECT(e == NVPRORES_ERR_AGAIN, "decode depth %d: submit on a full queue: %d", m.depth, e);
+                e = nvprores_decode(dec, pk.data(), pk.size(), &imgs[0]);
+                EXPECT(e == NVPRORES_ERR_INVALID_PARAMETER, "sync decode while queued: %d", e);
+            }
+            void* op = nullptr;
+            e = nvprores_decode_retrieve(dec, m.poll ? 0 : 1, &op);
+            if (e == NVPRORES_ERR_AGAIN) {
+                not_ready++;
+                continue;
+            }
+            EXPECT(e == 0, "decode depth %d: retrieve %d: %d", m.depth, got, e);
+            EXPECT(op == (void*)(intptr_t)(got + 1), "decode depth %d: frame %d out of order", m.depth, got);
+            if (m.device) nvprores_device_copy(outs[got].data(), dev[got].mem, outs[got].size(), 0);
+            if (e || outs[got] != refs[got % npkt]) bad++;
+            got++;
+        }
+        EXPECT(bad == 0, "decode depth %d%s: %d of %d frames differ", m.depth,
+               m.device ? " device output" : "", bad, frames);
+        std::printf("  decode async depth %d%s%s: %d frames%s", m.depth, m.device ? " device" : "",
+                    m.poll ? " polled" : "", got, bad ? " FAIL" : " ok");
+        if (m.poll) std::printf(" (%d polls not ready)", not_ready);
+        std::printf("\n");
+        // destroy with a frame queued
+        const std::vector<uint8_t>& pk = pkts[0];
+        nvprores_decode_submit(dec, pk.data(), pk.size(), &imgs[0], nullptr);
+        nvprores_decoder_destroy(dec);
+    }
+}
+
 void run_case(const Case& c, int frames)
 {
     std::printf("case %-14s %dx%d %s profile %d%s\n", c.name, c.w, c.h, fmt_name(c.format), c.profile,
@@ -510,6 +591,7 @@ void run_case(const Case& c, int frames)
     nvprores_decoder_destroy(dgpu);
     p.backend = NVPRORES_BACKEND_CUDA;
     async_pass(c, p, src_bufs, cpu_pkts);
+    decode_async_pass(c, cpu_pkts);
 }
 
 // Corrupt packets: both decoders must report the same status and produce the
@@ -693,9 +775,47 @@ int bench(int w, int h, int frames, int fmt)
             t0 = now();
             for (int f = 0; f < frames; f++) nvprores_decode(dec, pkt, n, &oi);
             double td = now() - t0;
+            // decode with frames in flight (CUDA), one output per frame in
+            // flight, in the same kind of memory
+            double td_async = 0;
+            const int dec_depth = 3;
+            if (backend == NVPRORES_BACKEND_CUDA) {
+                NvProResDecoder* da = nvprores_decoder_create(backend, 0, 0, &e);
+                std::vector<std::vector<uint8_t>> ov;
+                PinnedBuffer op[dec_depth];
+                NvProResImage oimg[dec_depth];
+                bool ok = da && nvprores_decoder_set_queue_depth(da, dec_depth) == 0;
+                for (int i = 0; ok && i < dec_depth; i++) {
+                    uint8_t* b;
+                    if (pinned) {
+                        ok = op[i].init(img_bytes);
+                        b = op[i].data();
+                    } else {
+                        ov.emplace_back(img_bytes);
+                        b = ov.back().data();
+                    }
+                    if (ok) nvprores_image_fill(&oimg[i], fmt, w, h, b, NVPRORES_MEMORY_HOST);
+                }
+                if (ok) {
+                    for (int i = 0; i < dec_depth; i++) nvprores_decode_submit(da, pkt, n, &oimg[i], nullptr);
+                    while (nvprores_decode_pending(da)) nvprores_decode_retrieve(da, 1, nullptr);
+                    t0 = now();
+                    for (int f = 0; f < frames; f++) {
+                        if (nvprores_decode_pending(da) == dec_depth) nvprores_decode_retrieve(da, 1, nullptr);
+                        nvprores_decode_submit(da, pkt, n, &oimg[f % dec_depth], nullptr);
+                    }
+                    while (nvprores_decode_pending(da)) nvprores_decode_retrieve(da, 1, nullptr);
+                    td_async = now() - t0;
+                }
+                nvprores_decoder_destroy(da);
+            }
             std::printf("  %-4s encode %7.1f fps (%.1f Mbit/frame)  decode %7.1f fps  (%s host memory)\n",
                         nvprores_backend_name(backend), frames / te, total * 8.0 / frames / 1e6,
                         frames / td, pinned ? "page-locked" : "pageable");
+            if (td_async > 0)
+                std::printf("  %-4s decode %7.1f fps with %d frames in flight (%s host memory)\n",
+                            nvprores_backend_name(backend), frames / td_async, dec_depth,
+                            pinned ? "page-locked" : "pageable");
             for (int owned = 0; owned < 2; owned++)
                 if (te_async[owned] > 0)
                     std::printf("  %-4s encode %7.1f fps with %d frames in flight, packets %s (%s host "

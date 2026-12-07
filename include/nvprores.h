@@ -314,6 +314,32 @@ NVPRORES_API int nvprores_decoder_set_precision(NvProResDecoder* dec, int bits);
 NVPRORES_API int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size,
                                  const NvProResImage* out);
 
+/* Frames in flight, as for the encoder: submit parses the packet and queues
+ * the frame without waiting for the GPU; retrieve finishes frames in
+ * submission order. The CUDA backend overlaps up to the queue depth frames;
+ * the CPU backend decodes during submit.
+ *
+ * - set_queue_depth: 1..8 (default 1), only with nothing queued. The CUDA
+ *   backend holds one set of frame buffers per frame in flight.
+ * - submit returns NVPRORES_ERR_AGAIN when the queue is full; on any other
+ *   error (a damaged frame header, a wrong output image) nothing was queued.
+ * - The packet and the output image must stay valid, and the output unread,
+ *   until the frame has been retrieved.
+ * - retrieve with wait = 0 returns NVPRORES_ERR_AGAIN while the oldest frame
+ *   is not finished. Any other return consumes it and is that frame's
+ *   result, as nvprores_decode returns it (NVPRORES_ERR_SLICE_ERRORS for
+ *   damaged slices); *opaque is the value given to submit. With nothing
+ *   queued it returns NVPRORES_ERR_INVALID_PARAMETER.
+ * - Damaged slices keep what an earlier frame decoded there: with frames in
+ *   flight not necessarily the previous frame.
+ * - nvprores_decode returns NVPRORES_ERR_INVALID_PARAMETER while frames are
+ *   queued. Destroying the decoder discards queued frames. */
+NVPRORES_API int nvprores_decoder_set_queue_depth(NvProResDecoder* dec, int depth);
+NVPRORES_API int nvprores_decode_submit(NvProResDecoder* dec, const uint8_t* data, size_t size,
+                                        const NvProResImage* out, void* opaque);
+NVPRORES_API int nvprores_decode_retrieve(NvProResDecoder* dec, int wait, void** opaque);
+NVPRORES_API int nvprores_decode_pending(const NvProResDecoder* dec);
+
 #ifdef __cplusplus
 }
 #endif
