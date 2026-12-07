@@ -108,60 +108,65 @@ PR_HD bool max_quant_fits(const EncGeom& g, const SliceEst& e, int mbs)
     return e.bits[g.max_quant] <= g.bits_per_mb * mbs;
 }
 
-// The per-row trellis (find_quant_thread / find_slice_quant tail). est
-// points at the first slice of the row, nodes holds (slices_width + 1) * 16
-// entries. Writes the chosen slot (quantiser index into SliceEst) and the
-// quantiser for every slice of the row.
-PR_HD void trellis_row(const EncGeom& g, const SliceEst* est, TrellisNode* nodes, int* out_slot,
-                       int* out_quant)
+// The per-row trellis (find_quant_thread / find_slice_quant tail). nodes
+// holds (slices_width + 1) * TRELLIS_WIDTH entries for one row: column 0 is
+// the start, column mb + 1 the nodes after slice mb. Column mb + 1 depends
+// only on column mb, so its nodes can be computed in parallel
+// (trellis_node), column after column.
+PR_HD void trellis_start(const EncGeom& g, TrellisNode* nodes)
 {
-    const int min_quant = g.min_quant, max_quant = g.max_quant;
-    for (int q = min_quant; q < max_quant + 2; q++) {
+    for (int q = g.min_quant; q < g.max_quant + 2; q++) {
         nodes[q].prev_node = -1;
         nodes[q].bits = 0;
         nodes[q].score = 0;
         nodes[q].quant = q;
     }
-    int mps = g.mbs_per_slice;
-    int best = 0;
-    int mb = 0;
-    for (int x = 0; x < g.mb_width; x += mps, mb++) {
-        while (g.mb_width - x < mps) mps >>= 1;
-        const int tn = (mb + 1) * TRELLIS_WIDTH;
-        const SliceEst& e = est[mb];
-        for (int q = min_quant; q < max_quant + 2; q++) {
-            nodes[tn + q].prev_node = -1;
-            nodes[tn + q].quant = q;
-        }
-        nodes[tn + max_quant + 1].quant = e.overquant;
+}
 
-        const int bits_limit = (x + mps) * g.bits_per_mb;
-        for (int pq = min_quant; pq < max_quant + 2; pq++) {
-            const int prev = tn - TRELLIS_WIDTH + pq;
-            for (int q = min_quant; q < max_quant + 2; q++) {
-                const int cur = tn + q;
-                int bits = nodes[prev].bits + e.bits[q];
-                int error = e.score[q];
-                if (bits > bits_limit) error = SCORE_LIMIT;
-                int new_score;
-                if (nodes[prev].score < SCORE_LIMIT && error < SCORE_LIMIT)
-                    new_score = nodes[prev].score + error;
-                else
-                    new_score = SCORE_LIMIT;
-                if (nodes[cur].prev_node == -1 || nodes[cur].score >= new_score) {
-                    nodes[cur].bits = bits;
-                    nodes[cur].score = new_score;
-                    nodes[cur].prev_node = prev;
-                }
-            }
+// Node q of column mb + 1. e is slice mb's estimate, mb_end the macroblock
+// column where the slice ends (the row's bit budget so far).
+PR_HD void trellis_node(const EncGeom& g, const SliceEst& e, TrellisNode* nodes, int mb, int mb_end,
+                        int q)
+{
+    const int tn = (mb + 1) * TRELLIS_WIDTH;
+    const int bits_limit = mb_end * g.bits_per_mb;
+    TrellisNode n;
+    n.prev_node = -1;
+    n.bits = 0;
+    n.score = 0;
+    n.quant = q == g.max_quant + 1 ? e.overquant : q;
+    for (int pq = g.min_quant; pq < g.max_quant + 2; pq++) {
+        const int prev = tn - TRELLIS_WIDTH + pq;
+        const TrellisNode pn = nodes[prev];
+        int bits = pn.bits + e.bits[q];
+        int error = e.score[q];
+        if (bits > bits_limit) error = SCORE_LIMIT;
+        int new_score;
+        if (pn.score < SCORE_LIMIT && error < SCORE_LIMIT)
+            new_score = pn.score + error;
+        else
+            new_score = SCORE_LIMIT;
+        if (n.prev_node == -1 || n.score >= new_score) {
+            n.bits = bits;
+            n.score = new_score;
+            n.prev_node = prev;
         }
-        int error = nodes[tn + min_quant].score;
-        best = tn + min_quant;
-        for (int q = min_quant + 1; q < max_quant + 2; q++) {
-            if (nodes[tn + q].score <= error) {
-                error = nodes[tn + q].score;
-                best = tn + q;
-            }
+    }
+    nodes[tn + q] = n;
+}
+
+// The best node of the last column, then the path back to the start.
+// Writes the chosen slot (quantiser index into SliceEst) and the quantiser
+// of every slice of the row.
+PR_HD void trellis_finish(const EncGeom& g, const TrellisNode* nodes, int* out_slot, int* out_quant)
+{
+    const int tn = g.slices_width * TRELLIS_WIDTH;
+    int error = nodes[tn + g.min_quant].score;
+    int best = tn + g.min_quant;
+    for (int q = g.min_quant + 1; q < g.max_quant + 2; q++) {
+        if (nodes[tn + q].score <= error) {
+            error = nodes[tn + q].score;
+            best = tn + q;
         }
     }
     int q = best;
@@ -170,6 +175,22 @@ PR_HD void trellis_row(const EncGeom& g, const SliceEst* est, TrellisNode* nodes
         out_quant[x] = nodes[q].quant;
         q = nodes[q].prev_node;
     }
+}
+
+// The whole trellis of one row, serially. est points at the row's first
+// slice.
+PR_HD void trellis_row(const EncGeom& g, const SliceEst* est, TrellisNode* nodes, int* out_slot,
+                       int* out_quant)
+{
+    trellis_start(g, nodes);
+    int mps = g.mbs_per_slice;
+    int mb = 0;
+    for (int x = 0; x < g.mb_width; x += mps, mb++) {
+        while (g.mb_width - x < mps) mps >>= 1;
+        for (int q = g.min_quant; q < g.max_quant + 2; q++)
+            trellis_node(g, est[mb], nodes, mb, x + mps, q);
+    }
+    trellis_finish(g, nodes, out_slot, out_quant);
 }
 
 // Slice header size in bytes and the size of the whole slice.

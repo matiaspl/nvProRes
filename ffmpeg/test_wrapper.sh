@@ -23,16 +23,16 @@ pkts() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-
 tags() { $ff $2 -i "$1" -frames:v 1 -f rawvideo -y /dev/null 2>&1 | sed -n 's/.*Stream #0:0.*Video: prores[^,]*, \([^)]*)\).*/\1/p' | head -1; }
 pix()  { $ff -v error $2 -i "$1" -f rawvideo - | md5sum | cut -c1-32; }
 
-# case NAME LAVFI_SOURCE FRAMES "encoder options"
+# case NAME LAVFI_SOURCE FRAMES "encoder options" ["prores_cuda-only options"]
 run() {
-    name=$1 src=$2 frames=$3 opts=$4
+    name=$1 src=$2 frames=$3 opts=$4 nvopts=${5:-}
     ok=1
     $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
         { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
     ref=$(pkts "$work/ks.mov")
     for be in $backends; do
         if ! $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_cuda -backend "$be" \
-                $opts "$work/nv.mov"; then
+                $opts $nvopts "$work/nv.mov"; then
             echo "  $be: encode failed"; ok=0; continue
         fi
         [ "$(pkts "$work/nv.mov")" = "$ref" ] || { echo "  $be: packets differ from prores_ks"; ok=0; }
@@ -59,6 +59,45 @@ run alpha_tff   "testsrc2=s=720x576:r=25,format=yuva444p12le,$N,setfield=tff" 2 
 run colour_709  "testsrc2=s=640x360:r=25,format=yuv422p10le,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709" 2 "-profile:v hq"
 run colour_raw  "testsrc2=s=640x360:r=25,format=yuv422p10le,setparams=color_primaries=bt470m:color_trc=bt470m:colorspace=fcc" 2 "-profile:v hq"
 run vendor_qmat "testsrc2=s=320x240:r=25,format=yuv422p10le,$N" 2 "-profile:v hq -quant_mat default -vendor apl0 -bits_per_mb 600"
+# more frames than are in flight: queue filling, draining at the end, and
+# the same with one frame at a time
+run long_30     "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 30 "-profile:v hq"
+run long_depth1 "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 12 "-profile:v hq" "-frames_in_flight 1"
+# field order changes mid-stream: frames in flight in two encoders at once
+FO="s=720x486:r=25:d=0.24,format=yuv422p10le,$N"
+run field_switch "testsrc2=$FO,setfield=tff[a];testsrc2=$FO,setfield=bff[b];[a][b]concat[out0]" 12 "-profile:v hq -flags +ildct"
+
+# CUDA frames (hwupload into the primary context): encoded in device memory,
+# same packets. hwupload_cuda would make a context of its own.
+run_hw() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
+    name=$1 src=$2 frames=$3 opts=$4
+    $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
+        { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
+    if $ff -v error -y -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
+            -f lavfi -i "$src" -vf hwupload -frames:v "$frames" -c:v prores_cuda $opts "$work/nv.mov" &&
+       [ "$(pkts "$work/nv.mov")" = "$(pkts "$work/ks.mov")" ]; then
+        echo "ok   $name (CUDA frames)"; pass=$((pass+1))
+    else
+        echo "FAIL $name (CUDA frames)"; fail=$((fail+1))
+    fi
+}
+case " $backends " in
+*" cuda "*)
+    if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
+       $ff -v error -init_hw_device cuda=cu:0 -f lavfi -i testsrc2 -frames:v 1 -f null - 2>/dev/null; then
+        # the upload format is named: left to itself FFmpeg may pick
+        # yuv422p16, which the encoder does not take. p210 holds the 10-bit
+        # samples exactly; FFmpeg's conversion to p216 does not.
+        run_hw hw_422     "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 12 "-profile:v hq"
+        run_hw hw_422_d1  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 6 "-profile:v hq -frames_in_flight 1"
+        run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
+        run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
+        run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"
+        run_hw hw_xq_a8   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff,format=yuva444p10le" 6 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
+    else
+        echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
+    fi ;;
+esac
 
 echo "wrapper: $pass passed, $fail failed"
 [ $fail -eq 0 ]

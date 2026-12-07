@@ -443,15 +443,235 @@ void test_qdiv()
     CHECK(bad == 0, "qdiv signed: %lld mismatches", bad);
 }
 
+// The coder's two coefficient layouts (BlockMajor on the CPU, ScanMajor on
+// the GPU) must give the same estimates and bitstreams, the overquant lower
+// bounds must never exceed the estimate, and the packed codebook lookups
+// must match proresdata.c.
+void test_coder_paths()
+{
+    using namespace nvpr;
+    static const uint8_t scan[64] = {
+         0,  1,  8,  9,  2,  3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27,
+         4,  5, 12, 20, 13,  6,  7, 14, 21, 28, 29, 22, 15, 23, 30, 31,
+        32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44,
+        51, 58, 59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63 };
+    static const uint8_t run_ref[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29,
+                                         0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
+    static const uint8_t lev_ref[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
+    static const uint8_t dc_ref[7] = { 0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70 };
+    int bad = 0;
+    for (int i = 0; i < 16; i++) bad += run_to_cb(i) != run_ref[i];
+    for (int i = 0; i < 10; i++) bad += lev_to_cb(i) != lev_ref[i];
+    for (int i = 0; i < 7; i++) bad += dc_codebook(i) != dc_ref[i];
+    CHECK(bad == 0, "codebook tables: %d mismatches", bad);
+
+    uint8_t mat[64];
+    for (int k = 0; k < 64; k++) mat[k] = (uint8_t)(4 + (k * 7) % 60);
+    uint32_t seed = 12345;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    int layout_bad = 0, bound_bad = 0, upto_bad = 0, cases = 0;
+    for (int bps : { 2, 4, 6, 8, 12, 16, 32 }) {
+        const int n = bps <= 8 ? 8 : (bps <= 16 ? 16 : 32);   // slot size, as on the GPU
+        for (int amp : { 0, 3, 40, 600, 9000, 32767 }) {
+            std::vector<int16_t> bm((size_t)bps * 64), sm((size_t)n * 64, 0);
+            for (int b = 0; b < bps; b++)
+                for (int k = 0; k < 64; k++) {
+                    int v = amp ? (int)(rnd() % (2u * amp + 1)) - amp : 0;
+                    if (k == 0) v = 0x4000 + (int)(rnd() % 8192) - 4096;   // DC around mid grey
+                    if (rnd() % 4 == 0 && k) v = 0;                         // runs of zeros
+                    bm[(size_t)b * 64 + k] = sm[(size_t)k * n + b] = (int16_t)v;
+                }
+            const BlockMajor cb{ bm.data() };
+            const ScanMajor cs{ sm.data(), n };
+            int est[129];
+            for (int q = 1; q <= 128; q++) {
+                int e1 = 0, e2 = 0;
+                est[q] = estimate_plane(&e1, cb, bps, scan, mat, q);
+                layout_bad += estimate_plane(&e2, cs, bps, scan, mat, q) != est[q] || e1 != e2;
+                uint8_t o1[16384], o2[16384];
+                BitWriter w1, w2;
+                w1.init(o1, sizeof(o1));
+                w2.init(o2, sizeof(o2));
+                encode_plane(w1, cb, bps, scan, mat, q);
+                encode_plane(w2, cs, bps, scan, mat, q);
+                layout_bad += w1.pos != w2.pos || std::memcmp(o1, o2, w1.pos) != 0 ||
+                              (int)w1.pos * 8 != est[q];
+                bound_bad += bound_plane(cs, bps, scan, mat, q) > est[q];
+                cases++;
+            }
+            for (int q = 1; q <= 128; q++) {
+                const int ub = bound_plane_upto(cs, bps, scan, mat, q);
+                for (int q2 = 1; q2 <= q; q2++) upto_bad += ub > est[q2];
+            }
+        }
+    }
+    CHECK(layout_bad == 0, "block-major vs scan-major coder: %d of %d differ", layout_bad, cases);
+    CHECK(bound_bad == 0, "bound_plane over the estimate: %d of %d", bound_bad, cases);
+    CHECK(upto_bad == 0, "bound_plane_upto over an estimate: %d", upto_bad);
+}
+
+// submit/retrieve on the CPU backend: same packets as nvprores_encode, in
+// order, with the queue rules of the header.
+void test_async()
+{
+    const int w = 96, h = 64, n = 5;
+    std::vector<Buf> src;
+    for (int i = 0; i < n; i++) {
+        src.emplace_back(NVPRORES_FMT_YUV422P10, w, h);
+        fill_planar(src.back(), 10, false, false, i);
+    }
+    NvProResEncodeParams p = params(w, h, NVPRORES_PROFILE_HQ);
+    std::vector<std::vector<uint8_t>> ref;
+    for (int i = 0; i < n; i++) {
+        int e = 0;
+        ref.push_back(encode(p, src[i].img, &e));
+        CHECK(e == 0, "sync encode %d: %d", i, e);
+    }
+    for (int depth : { 0, 1, 2, 3, 9 }) {
+        p.queue_depth = depth;
+        int e = 0;
+        NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+        CHECK(enc, "create depth %d: %d", depth, e);
+        if (!enc) continue;
+        const int d = depth < 1 ? 1 : depth > 8 ? 8 : depth;
+        NvProResPacket pk;
+        CHECK(nvprores_encode_retrieve(enc, 1, &pk) == NVPRORES_ERR_INVALID_PARAMETER, "retrieve empty");
+        int next = 0, got = 0;
+        while (got < n) {
+            // fill the queue, then check it is full
+            while (next < n && nvprores_encode_pending(enc) < d) {
+                e = nvprores_encode_submit(enc, &src[next].img, (void*)(intptr_t)(next + 1));
+                CHECK(e == 0, "submit %d: %d", next, e);
+                next++;
+            }
+            if (next < n) {
+                e = nvprores_encode_submit(enc, &src[next].img, nullptr);
+                CHECK(e == NVPRORES_ERR_AGAIN, "submit on a full queue: %d", e);
+                std::vector<uint8_t> tmp(nvprores_encoder_max_frame_size(enc));
+                size_t bytes = 0;
+                e = nvprores_encode(enc, &src[0].img, tmp.data(), tmp.size(), &bytes);
+                CHECK(e == NVPRORES_ERR_INVALID_PARAMETER, "sync encode while queued: %d", e);
+            }
+            e = nvprores_encode_retrieve(enc, got & 1, &pk);
+            if (e == NVPRORES_ERR_AGAIN) continue;
+            CHECK(e == 0, "retrieve %d: %d", got, e);
+            CHECK(pk.opaque == (void*)(intptr_t)(got + 1), "frame order at %d", got);
+            CHECK(pk.size == ref[got].size() && std::memcmp(pk.data, ref[got].data(), pk.size) == 0,
+                  "depth %d frame %d differs from nvprores_encode", depth, got);
+            got++;
+        }
+        CHECK(nvprores_encode_pending(enc) == 0, "pending after drain");
+        // sync encoding works again once drained
+        std::vector<uint8_t> tmp(nvprores_encoder_max_frame_size(enc));
+        size_t bytes = 0;
+        CHECK(nvprores_encode(enc, &src[1].img, tmp.data(), tmp.size(), &bytes) == 0 &&
+                  bytes == ref[1].size() && std::memcmp(tmp.data(), ref[1].data(), bytes) == 0,
+              "sync encode after async");
+        // destroy with frames still queued
+        nvprores_encode_submit(enc, &src[0].img, nullptr);
+        nvprores_encoder_destroy(enc);
+    }
+    // packets whose memory the caller keeps, past the encoder's life
+    p.queue_depth = 2;
+    int e = 0;
+    NvProResEncoder* enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+    {
+        NvProResPacket pk;
+        NvProResPacketBuffer* buf = (NvProResPacketBuffer*)&pk;
+        CHECK(nvprores_encode_retrieve_buffer(enc, 1, &pk, &buf) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  !buf,
+              "retrieve_buffer empty");
+        std::vector<std::pair<NvProResPacketBuffer*, NvProResPacket>> held;
+        for (int i = 0; i < n; i++) {
+            CHECK(nvprores_encode_submit(enc, &src[i].img, (void*)(intptr_t)(i + 1)) == 0, "submit %d", i);
+            if (nvprores_encode_pending(enc) == 2 || i == n - 1) {
+                while (nvprores_encode_pending(enc)) {
+                    e = nvprores_encode_retrieve_buffer(enc, 1, &pk, &buf);
+                    CHECK(e == 0 && buf, "retrieve_buffer: %d", e);
+                    if (buf) held.push_back({ buf, pk });
+                }
+            }
+        }
+        nvprores_encoder_destroy(enc);
+        CHECK(held.size() == (size_t)n, "retrieve_buffer: %zu packets", held.size());
+        for (size_t i = 0; i < held.size(); i++) {
+            const NvProResPacket& q = held[i].second;
+            bool pad = true;
+            for (int k = 0; k < NVPRORES_PACKET_PADDING; k++) pad = pad && q.data[q.size + k] == 0;
+            CHECK(q.opaque == (void*)(intptr_t)(i + 1) && q.size == ref[i].size() &&
+                      std::memcmp(q.data, ref[i].data(), q.size) == 0 && pad,
+                  "retrieve_buffer frame %zu", i);
+            nvprores_packet_buffer_release(held[i].first);
+        }
+    }
+    // decode frames in flight on the CPU backend (emulated): same frames,
+    // same order, the queue rules
+    {
+        NvProResDecoder* dec = nvprores_decoder_create(NVPRORES_BACKEND_CPU, 0, 0, &e);
+        CHECK(nvprores_decoder_set_queue_depth(dec, 0) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  nvprores_decoder_set_queue_depth(dec, 9) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  nvprores_decoder_set_queue_depth(dec, 2) == 0,
+              "decoder queue depth");
+        CHECK(nvprores_decode_retrieve(dec, 1, nullptr) == NVPRORES_ERR_INVALID_PARAMETER,
+              "decode retrieve empty");
+        std::vector<Buf> outs;
+        outs.reserve(n);   // images point into each Buf
+        for (int i = 0; i < n; i++) outs.emplace_back(NVPRORES_FMT_YUV422P10, w, h);
+        int got = 0;
+        for (int i = 0; i < n; i++) {
+            if (nvprores_decode_pending(dec) == 2) {
+                void* op = nullptr;
+                CHECK(nvprores_decode_retrieve(dec, 1, &op) == 0 && op == (void*)(intptr_t)(got + 1),
+                      "decode retrieve %d", got);
+                got++;
+            }
+            CHECK(nvprores_decode_submit(dec, ref[i].data(), ref[i].size(), &outs[i].img,
+                                         (void*)(intptr_t)(i + 1)) == 0,
+                  "decode submit %d", i);
+            if (nvprores_decode_pending(dec) == 2) {
+                CHECK(nvprores_decode_submit(dec, ref[i].data(), ref[i].size(), &outs[i].img, nullptr) ==
+                          NVPRORES_ERR_AGAIN,
+                      "decode submit on a full queue");
+                CHECK(nvprores_decode(dec, ref[i].data(), ref[i].size(), &outs[i].img) ==
+                          NVPRORES_ERR_INVALID_PARAMETER,
+                      "sync decode while queued");
+                CHECK(nvprores_decoder_set_queue_depth(dec, 3) == NVPRORES_ERR_INVALID_PARAMETER,
+                      "depth change while queued");
+            }
+        }
+        while (nvprores_decode_pending(dec)) {
+            void* op = nullptr;
+            CHECK(nvprores_decode_retrieve(dec, 1, &op) == 0 && op == (void*)(intptr_t)(got + 1),
+                  "decode retrieve %d", got);
+            got++;
+        }
+        for (int i = 0; i < n; i++) {
+            Buf sync(NVPRORES_FMT_YUV422P10, w, h);
+            CHECK(decode(ref[i], sync.img) == 0 && sync.mem == outs[i].mem, "decode async frame %d", i);
+        }
+        nvprores_decoder_destroy(dec);
+    }
+    // wrong-size image: rejected without queueing
+    enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
+    Buf small(NVPRORES_FMT_YUV422P10, w / 2, h);
+    CHECK(nvprores_encode_submit(enc, &small.img, nullptr) == NVPRORES_ERR_INVALID_PARAMETER &&
+              nvprores_encode_pending(enc) == 0,
+          "bad image queued");
+    nvprores_encoder_destroy(enc);
+    std::printf("async ok\n");
+}
+
 int main()
 {
     test_qdiv();
+    test_coder_paths();
     test_basics();
     test_params();
     test_roundtrip();
     test_packed_formats();
     test_controls();
     test_damage();
+    test_async();
     std::printf("%d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1,0 +1,240 @@
+# Optimisation plan
+
+The original plan came from the "Encode/decode CUDA optimization" session,
+written from reading the code before any GPU was available. This revision
+(2026-12-06) marks what is done and adds what the first two GPU runs on an
+RTX 4000 Ada turned up
+([first run](benchmarks/2026-12-06-rtx4000ada.md),
+[rate control](benchmarks/2026-12-06-rtx4000ada-rate-control.md)).
+Item numbers are the original's. Updated again for items 18-20 on the
+encoder (branch `cuda-async-encode`,
+[measured](benchmarks/2026-12-06-rtx4000ada-frames-in-flight.md)) and the
+removal of the CUDA emulator.
+
+The ground rule is unchanged: packets stay byte-identical to FFmpeg 9.1's
+`prores_ks` and decoded samples identical to its C decoder. That rules out
+tensor-core or floating-point DCTs.
+
+The CPU backend is a go/no-go reference for testing the CUDA path, not a
+product: it is not benchmarked or optimised here. Shared-code changes only
+need to keep it correct.
+
+Legend: **[x]** done, **[~]** partly done or done differently, **[-]** dropped, **[ ]** open.
+
+## What the hardware changed
+
+The original plan expected entropy coding and estimation to dominate and put
+warp-cooperative coding (item 8) first among the large items. The profile
+showed something else: `k_overquant`, the serial overquant search, took
+95-98% of GPU encode time, even on clean sources. Fixing it (PR #4) took GPU
+time per HQ frame from 57-174 ms to 3.1-4.4 ms without shared memory or warp
+intrinsics. After that:
+
+- `k_encode` (~1.5 ms per 1080p frame) is the largest kernel, and each
+  rate-control pass waits for a serial plane estimate (~0.35 ms).
+  Nsight Compute shows `k_est_planes` at ~22% warps active.
+- Through FFmpeg the encoder is now host-bound: the GPU needs ~3.4 ms per
+  1080p frame while FFmpeg delivers 129-155 fps. 2160p 4444 + alpha did not
+  speed up at all (66 MB pageable frames, ~8 ms of GPU time).
+
+So item 8 remains the biggest kernel gain, but item 18 and the new host items
+now matter more for end-to-end speed.
+
+## Step 0: profile
+
+- [x] Profile under Nsight Systems / Compute on a real GPU
+      (`tools/gpu_bench.sh`, PR #3; profile in PR #4).
+
+## Quick wins (PR #1, `fdf4815`)
+
+1. [x] **No 64-bit division in index math.** 32-bit indices, 2-D grids;
+   `k_fdct` runs all three planes in one launch.
+2. [x] **Faster quantiser division.** `QDiv`: exact 32-bit reciprocal,
+   checked exhaustively in `prores_tests`.
+3. [~] **Parallel `k_layout`.** Slice sizes and per-row sums are parallel
+   (`k_row_sizes`), but one thread still walks the macroblock rows (68 at
+   1080p). A block-wide scan remains; small next to items 8 and 18.
+4. [x] **Decoder zeroing** by `cudaMemsetAsync`; coefficient slots sized to
+   the frame's largest slice.
+5. [x] **Vectorised loads and stores** in `k_fdct` / `k_dec_idct`, rows
+   padded to 128 bytes. The IDCT grid no longer runs idle chroma threads.
+6. [x] **Read-only data** through `__ldg`; codebook lookups became packed
+   constants in PR #4 (a `switch` had compiled to a table in global memory).
+
+## Larger changes
+
+7. [x] **Coefficients in coding order.** `ScanMajor` on the GPU (PR #4);
+   the coder reads 8 blocks per 16-byte load. The CPU keeps block order.
+   Item 8 may want a layout with one lane per coefficient; revisit with it.
+8. [ ] **Warp-cooperative entropy coding and estimation**, one warp per
+   slice plane (ballot/popc for runs, shuffle for the previous nonzero,
+   warp scan for bit offsets). Now the top kernel item: it targets both
+   `k_encode` (~1.5 ms) and the plane estimate (~0.35 ms per pass).
+   Verified on the GPU only (see below).
+9. [~] **Parallel overquant search.** Done without warps (PR #4): one thread
+   per (slice, plane, quantiser) in two passes, a division-free lower bound
+   that rules quantisers out, and a dense work list. Gives the same result
+   as the serial walk. Item 8 would shorten each estimate inside it.
+10. [~] **Parallel trellis.** Done without warps (PR #4): one launch per
+    slice column, thread per (row, quantiser), tie-breaking preserved;
+    0.39 → 0.03 ms at 1080p. Nothing more needed.
+11. [-] **Fused decoder stages** (entropy decode into shared memory, IDCT
+    across the block). Not worth it, from the profile (item 21): the IDCT
+    takes 0.06 ms of a clean 1080p frame and the entropy decoder 0.6 ms,
+    and the coefficient traffic fusion would save is a fraction of the
+    first. The entropy decoder is latency-bound (one thread per slice
+    plane), which frames in flight hide (item 18).
+12. [x] **Faster bit reader.** On the GPU the reader refills whole aligned
+    32-bit words (`__ldg`, `__byte_perm`) and keeps at least 33 bits, instead
+    of one byte at a time; the CPU path is unchanged. Entropy decode of a
+    clean 1080p frame 0.98 → 0.62 ms, FFmpeg decode 455 → 552 fps (`782ab81`).
+    Staging the slice in shared memory was not needed: the loads are now
+    few and aligned.
+13. [ ] **Encoder output in 32-bit words** in shared memory, copied out
+    coalesced. Goes with item 8.
+14. [ ] **Keep coefficients in L2** (`cudaAccessPolicyWindow`). The RTX 4000
+    Ada has a large L2; measure L2 hit rate in Nsight Compute before doing it.
+    The two-pass overquant search re-reads coefficients less than the plan
+    assumed.
+
+**Emulator: removed.** `tests/cuda_emu` ran kernels one thread at a time and
+had no `__syncthreads`, shared memory or warp intrinsics, so it could not
+check items 8 and 11-13. With a GPU test host available it was removed;
+CUDA code is verified by `tools/gpu_bench.sh` (`prores_gpu_tests verify`,
+also with graphs off and with a tiny packet buffer, CUDA parity and the
+wrapper test).
+
+## Host-side pipeline
+
+15. [x] **Page-locked memory**: `nvprores_host_alloc`, banded page-locked
+    staging for pageable callers (`e56e047`).
+16. [x] **One synchronisation per frame**: device-side size, copy kernel;
+    regrow-and-recode only when the packet buffer is too small.
+17. [x] **CUDA graphs** for the fixed part of each frame.
+18. [~] **Several frames in flight**: done for the encoder. Library encode
+    with 3 frames in flight is 1.9-2.6x one at a time (1080p HQ 704-723 fps,
+    2160p HQ 288-298, 2160p 4444 + alpha 157-251).
+    `nvprores_encode_submit` / `_retrieve` / `_pending` and
+    `queue_depth` (1-8). The CUDA encoder has one slot per frame in flight
+    (stream, graph, scratch, planes, packet and staging buffers; tables
+    shared); slots are made on first use. Regrow-and-recode moved into
+    retrieve. Streams are non-blocking, so FFmpeg's legacy-stream uploads
+    cannot collide with graph capture. The FFmpeg encoder uses
+    `receive_packet` with `-frames_in_flight` (default 3) and copies each
+    packet once instead of twice; through FFmpeg the gain is up to +30% at
+    1080p and nothing at 2160p, where FFmpeg's own input path sets the pace
+    (see item 30). Decoder: done (`676a225`). `nvprores_decode_submit` /
+    `_retrieve` / `_pending` and `nvprores_decoder_set_queue_depth`; one
+    slot per frame in flight (stream, buffers, persistent planes, graph),
+    synchronous decode uses slot 0, so damaged slices behave as before. The
+    FFmpeg decoder uses `receive_frame` with `-frames_in_flight` (default
+    3). Library decode to pageable memory with 3 in flight: 1080p ~1420-1510
+    fps against ~590 one at a time.
+
+## New items from the GPU runs
+
+Host and FFmpeg wrapper:
+
+19. [~] **FFmpeg wrapper memory.** The encoder takes `AV_PIX_FMT_CUDA` frames
+    (hwupload, NVDEC) from device memory, 4444 + alpha included
+    (yuva444p10); they must be in the primary context (`hwupload` with
+    `-filter_hw_device`, not `hwupload_cuda`), and the encoder waits on
+    their stream on the GPU (`nvprores_encoder_set_input_stream`). With 8
+    frames in flight (the default for CUDA frames) the encoder keeps pace
+    with FFmpeg's own `hwupload`: 595-637 fps at 1080p against 651-701
+    for upload alone, and level at 2160p except noisy 4444 + alpha (items 31
+    and 32; [hwupload benchmark](benchmarks/2026-12-06-rtx4000ada-hwupload.md)).
+    With item 31, noisy 4444 + alpha is level too over longer runs.
+    Not done, on purpose:
+    `cudaHostRegister` on the encoder's input frames. Upstream pools own
+    those buffers and free them without telling the encoder, so it cannot
+    unregister them in time; item 20 covers pageable input instead.
+    Decoder: no custom `get_buffer2`. FFmpeg's frames are pageable, and the
+    driver's copy into them at retrieve already beats our own staging (item
+    20), so page-locking them would gain little at the cost of the same
+    ownership problem. Still open: decoding into CUDA frames
+    (`hw_frames_ctx`), for pipelines that stay on the GPU.
+20. [~] **Multi-threaded staging copies.** Done for the encoder, then
+    superseded by item 32: the CUDA driver's own staging of pageable
+    images is faster still, so the encoder's staging and thread pool are
+    gone. The decoder's download now goes the same way: a pageable output
+    image is copied by the driver at retrieve (a copy to pageable memory
+    blocks the host until the stream is done). Against the library's
+    staging, at 1 → 3 frames in flight: 1080p 540 → 1026-1043 became 596 →
+    1472-1511 fps, 2160p HQ 178-180 → 241-256 became 259 → 413-429, 2160p
+    4444 42 → 56 became 84-85 → 152-154.
+21. [x] **Decode on clean sources** was level with FFmpeg's SIMD decoder.
+    Profiled (`nsys --cuda-graph-trace=node`, clean 1080p HQ): the entropy
+    decoder took 0.98 ms per frame and the IDCT 0.06 ms; one thread per
+    slice plane leaves most of the GPU idle, so the decoder was
+    latency-bound, not transfer-bound. Items 12, 18 and 20 for the decoder
+    followed. Through FFmpeg, clean 1080p HQ decodes at 3478 fps against
+    1644 before and 1818 for `prores` with SIMD
+    ([decoder benchmark](benchmarks/2026-12-07-rtx4000ada-decoder.md)).
+22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
+    137 fps (pageable) to 251 fps (page-locked) with 3 frames in flight.
+    Through FFmpeg, clean 4444 + alpha from CUDA frames runs at FFmpeg's own
+    upload rate (65 of 66 fps with huge pages); noisy 4444 + alpha is held
+    back by its 33 MB packets (item 31), not by the kernels.
+
+Benchmarking and tooling:
+
+23. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
+    4444 noisy case failed on a full `/dev/shm`, again on 2026-12-07 with
+    leftover files there) and clean up between cases.
+24. [ ] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
+    so host-bound and GPU-bound cases are told apart in every report.
+25. [ ] Repeat the library bench and report the spread.
+26. [~] Toolchain: nvcc 13.1 cannot build on Fedora 44 (gcc 16; gcc 15
+    clashes with glibc 2.43 `rsqrt`). The clang path works and the README
+    shows it; still open: CI that builds both paths.
+27. [ ] Benchmark a second GPU class before tuning launch shapes to sm_89.
+28. [x] Stale emulator comment in `CMakeLists.txt`: gone with the emulator.
+29. [ ] Native Windows build (raised in the original session): MSVC lacks
+    `__builtin_clz`, `__builtin_popcount` and `__attribute__((visibility))`,
+    and the parity scripts are bash. WSL2 works without changes.
+30. [ ] **FFmpeg's raw-frame floor.** On the 4-vCPU host FFmpeg needs about
+    40 ms per 2160p yuva444p10 frame (66 MB) just to read and pass it
+    (`-c:v wrapped_avframe`), so rawvideo benchmarks at 2160p measure FFmpeg,
+    not the encoder. `gpu_bench.sh` now prints that floor per case. Use
+    longer cases, a source closer to real use, or the library bench to
+    judge the encoder. Most of that floor is page faults: FFmpeg's rawvideo
+    demuxer allocates every frame afresh and glibc maps 33-66 MB blocks
+    anew each time. `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` lifts FFmpeg's
+    2160p floor from 22 to 75 fps (yuva444p10) and from 85 to 179 fps
+    (yuv422p10), but cuts 1080p hwupload from ~660 to ~245 fps, so
+    `gpu_bench.sh` applies it only with `GPU_BENCH_HUGETLB=1`. The real fix
+    is in FFmpeg (a buffer pool in the rawvideo demuxer), not here.
+31. [x] **Zero-copy encoded packets.** `nvprores_encode_retrieve_buffer`
+    hands the caller the page-locked buffer the GPU wrote (with
+    `NVPRORES_PACKET_PADDING` zero bytes after it) until
+    `nvprores_packet_buffer_release`; released buffers return to a pool
+    shared by the encoder and its outstanding buffers, so release works
+    from any thread and after the encoder is destroyed. The FFmpeg encoder
+    wraps the buffer in the `AVPacket` (and dropped `AV_CODEC_CAP_DR1`).
+    Noisy 2160p 4444 + alpha from CUDA frames over 300 frames: 50-53 →
+    65-68 fps, against 68-70 for FFmpeg's upload alone. Still there: slots
+    of a large-packet stream each allocate a ~41 MB page-locked buffer
+    (24 ms each), a startup cost that 60-frame runs show.
+32. [x] **Host frames through FFmpeg.** The encoder thread spent ~1 ms per
+    1080p frame copying into page-locked staging, serialised with FFmpeg's
+    reading by memory traffic; more copy threads did not help. Pageable
+    images now go to `cudaMemcpy2DAsync` as they are, and the driver
+    stages them faster: 1080p HQ 274 → 380-420 fps, 2160p HQ clean 60 →
+    90 (FFmpeg alone: 93), library pageable rows up 3-24%. A library
+    thread for the copy, so submit returns at once, was slower on 4 vCPUs
+    (334-373 against 434-443 fps) and was not kept. Host frames still
+    reach only 52-58% of FFmpeg alone at 1080p; uploading with `hwupload`
+    first reaches 599-682 fps, and the README says so
+    ([benchmark](benchmarks/2026-12-07-rtx4000ada-host-frames.md)).
+
+## Suggested order
+
+1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
+   upload rate (2026-12-06).
+2. Item 8 (with 13) on the encoder, verified on the GPU. Through FFmpeg the
+   encoder is host-bound at 2160p, so this pays off in the library API and
+   with CUDA frames first.
+3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
+   (2026-12-07); item 11 dropped.
+4. Tooling items 23-25 in between; they are small.

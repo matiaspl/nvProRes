@@ -51,7 +51,8 @@ enum {
     NVPRORES_ERR_NO_DEVICE = -7,
     NVPRORES_ERR_CUDA = -8,
     NVPRORES_ERR_OUT_OF_MEMORY = -9,
-    NVPRORES_ERR_NOT_IMPLEMENTED = -10
+    NVPRORES_ERR_NOT_IMPLEMENTED = -10,
+    NVPRORES_ERR_AGAIN = -11           /* queue full, or frame not finished yet */
 };
 
 /* Profiles, numbered like FFmpeg's prores_ks -profile option. */
@@ -145,8 +146,20 @@ typedef struct NvProResEncodeParams {
     char vendor[4];      /* default "Lavc" (as FFmpeg) */
     int backend;         /* NVPRORES_BACKEND_* */
     int device;          /* CUDA device ordinal */
-    int threads;         /* CPU worker threads, 0 = all cores */
+    int threads;         /* CPU backend worker threads, 0 = all cores. The CUDA
+                          * backend does not use them. */
+    int queue_depth;     /* frames in flight with nvprores_encode_submit, 1..8
+                          * (default 1). The CUDA backend holds one set of
+                          * frame buffers per frame in flight. */
 } NvProResEncodeParams;
+
+/* A finished frame from nvprores_encode_retrieve(_buffer). */
+typedef struct NvProResPacket {
+    const uint8_t* data; /* library memory: valid until the next call on the encoder,
+                          * or from _retrieve_buffer until the buffer is released */
+    size_t size;
+    void* opaque;        /* as passed to nvprores_encode_submit */
+} NvProResPacket;
 
 /* Information from a frame header. */
 typedef struct NvProResFrameInfo {
@@ -197,6 +210,10 @@ NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, 
 NVPRORES_API int nvprores_host_alloc(int device, size_t bytes, void** ptr);
 NVPRORES_API void nvprores_host_free(void* ptr);
 
+/* The CUDA device ordinal that owns device memory `ptr`.
+ * NVPRORES_ERR_INVALID_PARAMETER if ptr is not CUDA device memory. */
+NVPRORES_API int nvprores_device_of_pointer(const void* ptr, int* device);
+
 /* ---------------------------------------------------------------- encoder */
 
 NVPRORES_API void nvprores_encode_params_default(NvProResEncodeParams* p);
@@ -222,6 +239,61 @@ NVPRORES_API int nvprores_encode_to_device(NvProResEncoder* enc, const NvProResI
                                            uint8_t* device_dst, size_t capacity,
                                            size_t* bytes);
 
+/* Device images produced on another CUDA stream (a cudaStream_t or CUstream
+ * of the encoder's device, in the device's primary context): every later
+ * frame waits on the GPU for the work queued on `stream` up to its encode or
+ * submit call, without blocking the host. NULL (the default) waits for the
+ * legacy default stream. Work on other streams must be finished by the
+ * caller. CUDA backend only. */
+NVPRORES_API int nvprores_encoder_set_input_stream(NvProResEncoder* enc, void* stream);
+
+/* Frames in flight. submit queues a frame and returns without waiting for
+ * the GPU; retrieve returns finished frames in submission order. The CUDA
+ * backend overlaps up to queue_depth frames (host copies, transfers and
+ * kernels); the CPU backend encodes during submit.
+ *
+ * - submit returns NVPRORES_ERR_AGAIN when queue_depth frames are queued;
+ *   retrieve one first. On any other error nothing was queued.
+ * - The image (host or device memory) must stay valid and unchanged until
+ *   its frame has been retrieved.
+ * - retrieve with wait = 0 returns NVPRORES_ERR_AGAIN while the oldest frame
+ *   is not finished; with wait != 0 it blocks. Any other return consumes the
+ *   frame: NVPRORES_OK fills *out, an error code is that frame's error (and
+ *   out->opaque is still set). With nothing queued it returns
+ *   NVPRORES_ERR_INVALID_PARAMETER.
+ * - out->data points into the encoder and stays valid until the next call
+ *   on this encoder (including submit).
+ * - nvprores_encode and nvprores_encode_to_device return
+ *   NVPRORES_ERR_INVALID_PARAMETER while frames are queued.
+ * - Destroying the encoder discards queued frames. */
+NVPRORES_API int nvprores_encode_submit(NvProResEncoder* enc, const NvProResImage* img,
+                                        void* opaque);
+NVPRORES_API int nvprores_encode_retrieve(NvProResEncoder* enc, int wait, NvProResPacket* out);
+/* Frames submitted and not yet retrieved. */
+NVPRORES_API int nvprores_encode_pending(const NvProResEncoder* enc);
+
+/* Writable, zeroed bytes after a packet from nvprores_encode_retrieve_buffer
+ * (FFmpeg's AV_INPUT_BUFFER_PADDING_SIZE). */
+#define NVPRORES_PACKET_PADDING 64
+
+/* A packet's memory owned by the caller. */
+typedef struct NvProResPacketBuffer NvProResPacketBuffer;
+
+/* As nvprores_encode_retrieve, but the packet's memory passes to the caller,
+ * so it need not be copied out: on NVPRORES_OK, out->data stays valid (and
+ * may be written) until nvprores_packet_buffer_release(*buffer), and is
+ * followed by NVPRORES_PACKET_PADDING zero bytes. Otherwise *buffer is NULL.
+ *
+ * The CUDA backend hands over the page-locked buffer the GPU wrote the frame
+ * to, and reuses released buffers for later frames; each buffer is about the
+ * size of the largest packet so far. Other backends copy into a new
+ * allocation. Release every buffer; release may be called from any thread,
+ * also after the encoder is destroyed. */
+NVPRORES_API int nvprores_encode_retrieve_buffer(NvProResEncoder* enc, int wait,
+                                                 NvProResPacket* out,
+                                                 NvProResPacketBuffer** buffer);
+NVPRORES_API void nvprores_packet_buffer_release(NvProResPacketBuffer* buffer);
+
 /* ---------------------------------------------------------------- decoder */
 
 /* Parse the frame header only. */
@@ -241,6 +313,32 @@ NVPRORES_API int nvprores_decoder_set_precision(NvProResDecoder* dec, int bits);
  * produced but some slices were damaged. */
 NVPRORES_API int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size,
                                  const NvProResImage* out);
+
+/* Frames in flight, as for the encoder: submit parses the packet and queues
+ * the frame without waiting for the GPU; retrieve finishes frames in
+ * submission order. The CUDA backend overlaps up to the queue depth frames;
+ * the CPU backend decodes during submit.
+ *
+ * - set_queue_depth: 1..8 (default 1), only with nothing queued. The CUDA
+ *   backend holds one set of frame buffers per frame in flight.
+ * - submit returns NVPRORES_ERR_AGAIN when the queue is full; on any other
+ *   error (a damaged frame header, a wrong output image) nothing was queued.
+ * - The packet and the output image must stay valid, and the output unread,
+ *   until the frame has been retrieved.
+ * - retrieve with wait = 0 returns NVPRORES_ERR_AGAIN while the oldest frame
+ *   is not finished. Any other return consumes it and is that frame's
+ *   result, as nvprores_decode returns it (NVPRORES_ERR_SLICE_ERRORS for
+ *   damaged slices); *opaque is the value given to submit. With nothing
+ *   queued it returns NVPRORES_ERR_INVALID_PARAMETER.
+ * - Damaged slices keep what an earlier frame decoded there: with frames in
+ *   flight not necessarily the previous frame.
+ * - nvprores_decode returns NVPRORES_ERR_INVALID_PARAMETER while frames are
+ *   queued. Destroying the decoder discards queued frames. */
+NVPRORES_API int nvprores_decoder_set_queue_depth(NvProResDecoder* dec, int depth);
+NVPRORES_API int nvprores_decode_submit(NvProResDecoder* dec, const uint8_t* data, size_t size,
+                                        const NvProResImage* out, void* opaque);
+NVPRORES_API int nvprores_decode_retrieve(NvProResDecoder* dec, int wait, void** opaque);
+NVPRORES_API int nvprores_decode_pending(const NvProResDecoder* dec);
 
 #ifdef __cplusplus
 }

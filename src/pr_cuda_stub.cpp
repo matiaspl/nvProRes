@@ -6,7 +6,7 @@
 
 namespace nvpr {
 
-std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig&, int, int* err)
+std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig&, int, int, int* err)
 {
     if (err) *err = NVPRORES_ERR_NO_DEVICE;
     return nullptr;
@@ -37,5 +37,7 @@ int cuda_host_alloc(int, size_t, void** ptr)
 void cuda_host_free(void*) {}
 
 int cuda_copy(void*, const void*, size_t, int) { return NVPRORES_ERR_NO_DEVICE; }
+
+int cuda_pointer_device(const void*, int*) { return NVPRORES_ERR_NO_DEVICE; }
 
 } // namespace nvpr
