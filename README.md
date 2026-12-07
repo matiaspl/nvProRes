@@ -92,6 +92,9 @@ Point-in-time measurements, each tied to a commit and a machine:
   CUDA frames at 88-103% of FFmpeg's own hwupload rate (1080p HQ
   595-637 fps); with packets handed over without a copy, noisy 2160p
   4444 + alpha too (65-68 of 68-70 fps over 300 frames)
+- [2026-12-07, RTX 4000 Ada, host frames](docs/benchmarks/2026-12-07-rtx4000ada-host-frames.md):
+  pageable images copied by the CUDA driver instead of the library's
+  staging; host frames through FFmpeg 1080p HQ 274 → 380-420 fps
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -263,9 +266,13 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 - The encoder keeps `-frames_in_flight` frames in the library at once, so its
   packets come out that many frames late (`AV_CODEC_CAP_DELAY`). The default
   is 8 for CUDA frames, whose encode needs several frames at once to keep
-  the GPU busy, and 3 for host frames, which are limited by the copy into
-  page-locked memory. Each frame costs GPU memory: about 30 MB at 1080p HQ,
-  130 MB at 2160p 4444 + alpha.
+  the GPU busy, and 3 for host frames, which are limited by the copy to the
+  GPU on FFmpeg's encoder thread. Each frame costs GPU memory: about 30 MB
+  at 1080p HQ, 130 MB at 2160p 4444 + alpha.
+- Host frames are copied to the GPU on FFmpeg's encoder thread. From a host
+  source it is faster to upload first (`-vf format=<source format>,hwupload`
+  as below), which moves that copy to FFmpeg's filter thread: 1080p HQ
+  599-682 fps against 380-435 (RTX 4000 Ada, 4 vCPUs).
 - With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
   frames, for example from `hwupload` or NVDEC, and encodes them where they
   are. They must be in the primary CUDA context, so upload with `hwupload`
