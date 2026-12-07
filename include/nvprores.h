@@ -154,9 +154,10 @@ typedef struct NvProResEncodeParams {
                           * frame buffers per frame in flight. */
 } NvProResEncodeParams;
 
-/* A finished frame from nvprores_encode_retrieve. */
+/* A finished frame from nvprores_encode_retrieve(_buffer). */
 typedef struct NvProResPacket {
-    const uint8_t* data; /* library memory, valid until the next call on the encoder */
+    const uint8_t* data; /* library memory: valid until the next call on the encoder,
+                          * or from _retrieve_buffer until the buffer is released */
     size_t size;
     void* opaque;        /* as passed to nvprores_encode_submit */
 } NvProResPacket;
@@ -271,6 +272,28 @@ NVPRORES_API int nvprores_encode_submit(NvProResEncoder* enc, const NvProResImag
 NVPRORES_API int nvprores_encode_retrieve(NvProResEncoder* enc, int wait, NvProResPacket* out);
 /* Frames submitted and not yet retrieved. */
 NVPRORES_API int nvprores_encode_pending(const NvProResEncoder* enc);
+
+/* Writable, zeroed bytes after a packet from nvprores_encode_retrieve_buffer
+ * (FFmpeg's AV_INPUT_BUFFER_PADDING_SIZE). */
+#define NVPRORES_PACKET_PADDING 64
+
+/* A packet's memory owned by the caller. */
+typedef struct NvProResPacketBuffer NvProResPacketBuffer;
+
+/* As nvprores_encode_retrieve, but the packet's memory passes to the caller,
+ * so it need not be copied out: on NVPRORES_OK, out->data stays valid (and
+ * may be written) until nvprores_packet_buffer_release(*buffer), and is
+ * followed by NVPRORES_PACKET_PADDING zero bytes. Otherwise *buffer is NULL.
+ *
+ * The CUDA backend hands over the page-locked buffer the GPU wrote the frame
+ * to, and reuses released buffers for later frames; each buffer is about the
+ * size of the largest packet so far. Other backends copy into a new
+ * allocation. Release every buffer; release may be called from any thread,
+ * also after the encoder is destroyed. */
+NVPRORES_API int nvprores_encode_retrieve_buffer(NvProResEncoder* enc, int wait,
+                                                 NvProResPacket* out,
+                                                 NvProResPacketBuffer** buffer);
+NVPRORES_API void nvprores_packet_buffer_release(NvProResPacketBuffer* buffer);
 
 /* ---------------------------------------------------------------- decoder */
 

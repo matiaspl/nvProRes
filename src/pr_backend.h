@@ -10,6 +10,12 @@
 
 #include <memory>
 
+// Behind the public NvProResPacketBuffer: a packet's memory handed to the
+// caller (nvprores_encode_retrieve_buffer), freed by delete from any thread.
+struct NvProResPacketBuffer {
+    virtual ~NvProResPacketBuffer() = default;
+};
+
 namespace nvpr {
 
 constexpr int kMaxQueueDepth = 8;
@@ -32,6 +38,15 @@ public:
     // NVPRORES_ERR_AGAIN (frame still queued) while it is not finished; any
     // other return consumes it. *data stays valid until the next call.
     virtual int retrieve(bool wait, const uint8_t** data, size_t* bytes)
+    {
+        return NVPRORES_ERR_NOT_IMPLEMENTED;
+    }
+    // As retrieve, but on success the packet's memory passes to the caller
+    // in *buf, with NVPRORES_PACKET_PADDING zero bytes after it. Only called
+    // when supports_packet_buffers(); the API layer copies otherwise.
+    virtual bool supports_packet_buffers() const { return false; }
+    virtual int retrieve_buffer(bool wait, uint8_t** data, size_t* bytes,
+                                NvProResPacketBuffer** buf)
     {
         return NVPRORES_ERR_NOT_IMPLEMENTED;
     }

@@ -88,6 +88,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   encoder frames in flight, threaded staging, CUDA frames (4444 + alpha
   included). Library encode 1.9-2.6x faster; through FFmpeg, 1080p HQ
   reaches 187-210 fps from host frames and 243 fps from CUDA frames
+- [2026-12-06, RTX 4000 Ada, CUDA frames](docs/benchmarks/2026-12-06-rtx4000ada-hwupload.md):
+  CUDA frames at 88-103% of FFmpeg's own hwupload rate (1080p HQ
+  595-637 fps); with packets handed over without a copy, noisy 2160p
+  4444 + alpha too (65-68 of 68-70 fps over 300 frames)
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -200,6 +204,12 @@ while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
   submit. An image must stay valid until its packet is retrieved.
 - `retrieve` with `wait = 0` returns `NVPRORES_ERR_AGAIN` while the oldest
   frame is not finished.
+- `nvprores_encode_retrieve_buffer` hands the packet's memory over instead,
+  so it need not be copied: it stays valid until
+  `nvprores_packet_buffer_release` (from any thread, also after the encoder
+  is destroyed) and ends in `NVPRORES_PACKET_PADDING` zero bytes. The CUDA
+  backend gives away the page-locked buffer the GPU wrote and reuses
+  released ones; the FFmpeg encoder wraps it in the `AVPacket`.
 - The CUDA backend overlaps the host copy of one frame with the GPU work of
   the others. Each frame in flight has its own set of GPU and page-locked
   buffers (made the first time it is needed), so memory grows with
@@ -251,21 +261,27 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
 - Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
-- The encoder keeps `-frames_in_flight` frames (default 3) in the library at
-  once, so its packets come out that many frames late (`AV_CODEC_CAP_DELAY`).
+- The encoder keeps `-frames_in_flight` frames in the library at once, so its
+  packets come out that many frames late (`AV_CODEC_CAP_DELAY`). The default
+  is 8 for CUDA frames, whose encode needs several frames at once to keep
+  the GPU busy, and 3 for host frames, which are limited by the copy into
+  page-locked memory. Each frame costs GPU memory: about 30 MB at 1080p HQ,
+  130 MB at 2160p 4444 + alpha.
 - With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
   frames, for example from `hwupload` or NVDEC, and encodes them where they
   are. They must be in the primary CUDA context, so upload with `hwupload`
   and `-filter_hw_device` (`hwupload_cuda` makes a context of its own, and
-  takes only a few formats). Name the upload format: `yuva444p10le` (4444
-  with alpha), `yuv444p10le`, or `p210le` for 10-bit 4:2:2 (FFmpeg may
-  otherwise pick yuv422p16, which the encoder does not take). p216 is
-  accepted too, but FFmpeg's conversion to it changes the 10-bit values,
-  so the packets need not match `prores_ks`.
+  takes only a few formats). Name the upload format, and make it the
+  source's own where possible, since a conversion costs a swscale pass on
+  the CPU: `yuv422p10le`, `yuv444p10le` or `yuva444p10le` (4444 with alpha).
+  Left to itself FFmpeg may pick yuv422p16, which the encoder does not
+  take. p210 is accepted too (exact for 10-bit samples, e.g. from NVDEC);
+  so is p216, but FFmpeg's conversion to it changes the 10-bit values, so
+  the packets need not match `prores_ks`.
 
   ```sh
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
-         -i in.mov -vf format=p210le,hwupload -c:v prores_cuda out.mov
+         -i in.mov -vf format=yuv422p10le,hwupload -c:v prores_cuda out.mov
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
          -i alpha.mov -vf format=yuva444p10le,hwupload -c:v prores_cuda -profile:v 4444 out.mov
   ```
@@ -281,14 +297,15 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
-On FFmpeg 9.1, `test_wrapper.sh` passes all 17 cases (2026-12-06, RTX 4000
+On FFmpeg 9.1, `test_wrapper.sh` passes all 19 cases (2026-12-06, RTX 4000
 Ada), on both backends where they apply:
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix
 - decoded samples, pixel format and colour tags matching `prores -cpuflags 0`
 - 30 frames and one frame in flight, a field-order switch mid-stream
-- CUDA frames: p210 4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
+- CUDA frames: yuv422p10 at the default and one frame in flight, p210
+  4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
   alpha (cuda backend)
 
 `apply.sh` also applies to FFmpeg master (December 2026).

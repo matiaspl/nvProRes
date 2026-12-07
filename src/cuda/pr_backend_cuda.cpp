@@ -38,6 +38,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
@@ -135,6 +136,53 @@ private:
     void* ptr_ = nullptr;
     void* dev_ = nullptr;
     size_t size_ = 0;
+};
+
+// Page-locked packet buffers that may outlive the encoder. A slot codes
+// into one; nvprores_encode_retrieve_buffer hands it to the caller, whose
+// release returns it here for a later frame. Shared by the encoder and the
+// buffers it handed out; release may come from any thread.
+class PacketPool {
+public:
+    explicit PacketPool(size_t keep) : keep_(keep) { free_.reserve(keep); }
+    // A buffer to ensure() to size; null when out of memory.
+    std::unique_ptr<PinnedBuf> take()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (!free_.empty()) {
+                std::unique_ptr<PinnedBuf> b = std::move(free_.back());
+                free_.pop_back();
+                return b;
+            }
+        }
+        return std::unique_ptr<PinnedBuf>(new (std::nothrow) PinnedBuf);
+    }
+    void put(std::unique_ptr<PinnedBuf> b)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (free_.size() < keep_) {
+                free_.push_back(std::move(b));   // no allocation: reserved
+                return;
+            }
+        }
+        // more than are kept: b is freed here, outside the lock
+    }
+
+private:
+    std::mutex m_;
+    std::vector<std::unique_ptr<PinnedBuf>> free_;
+    const size_t keep_;
+};
+
+struct PooledPacket final : NvProResPacketBuffer {
+    std::shared_ptr<PacketPool> pool;
+    std::unique_ptr<PinnedBuf> buf;
+    ~PooledPacket() override
+    {
+        if (buf) pool->put(std::move(buf));
+    }
 };
 
 // Device address of page-locked host memory, or null for pageable memory.
@@ -466,6 +514,13 @@ public:
     int init()
     {
         CK(cudaSetDevice(device_));
+        try {
+            // enough for every slot and as many packets again held by the
+            // caller; more are allocated and freed as needed
+            packets_ = std::make_shared<PacketPool>(2 * (size_t)depth_ + 2);
+        } catch (const std::bad_alloc&) {
+            return NVPRORES_ERR_OUT_OF_MEMORY;
+        }
         const EncGeom& g = cfg_.g;
         const size_t ns = (size_t)g.total_slices;
         std::vector<SliceGeom> slices = build_slices(g);
@@ -495,6 +550,7 @@ public:
         if (!S) return last_slot_error_;
         cudaStream_t s = S->stream.get();
         TRY(start(*S, img, img_device));
+        if (!S->packet.ensure(packet_hint_)) return NVPRORES_ERR_OUT_OF_MEMORY;
 
         // Where the finished frame goes: the caller's device buffer, the
         // caller's page-locked host buffer, or our page-locked buffer.
@@ -508,9 +564,9 @@ public:
         for (int attempt = 0;; attempt++) {
             uint64_t target_cap = capacity;
             if (via_stage) {
-                if (!S->host_packet.ensure(S->packet.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
-                target = S->host_packet.dev<uint8_t>();
-                target_cap = std::min<uint64_t>(capacity, S->host_packet.size());
+                if (!ensure_host_packet(*S)) return NVPRORES_ERR_OUT_OF_MEMORY;
+                target = S->host_packet->dev<uint8_t>();
+                target_cap = std::min<uint64_t>(capacity, host_cap(*S));
             }
             TRY(code(*S, target, target_cap));
             CK(cudaStreamSynchronize(s));
@@ -524,10 +580,10 @@ public:
                 // Larger than the device packet buffer: grow it and code the
                 // frame again from the same transformed planes.
                 if (attempt) return NVPRORES_ERR_CUDA;
-                if (!S->packet.ensure((size_t)res[0] + res[0] / 4)) return NVPRORES_ERR_OUT_OF_MEMORY;
+                if (!S->packet.ensure(grow_hint(res[0]))) return NVPRORES_ERR_OUT_OF_MEMORY;
                 continue;
             }
-            if (via_stage) std::memcpy(dst, S->host_packet.as<uint8_t>(), res[0]);
+            if (via_stage) std::memcpy(dst, S->host_packet->as<uint8_t>(), res[0]);
             *bytes = res[0];
             return res[2] ? NVPRORES_ERR_INVALID_DATA : NVPRORES_OK;
         }
@@ -549,8 +605,11 @@ public:
         Slot* S = slot(i);
         if (!S) return last_slot_error_;
         TRY(start(*S, img, img_device));
-        if (!S->host_packet.ensure(S->packet.size())) return NVPRORES_ERR_OUT_OF_MEMORY;
-        TRY(code(*S, S->host_packet.dev<uint8_t>(), S->host_packet.size()));
+        // A slot that has not yet seen a frame as large as another slot did
+        // grows now, rather than coding the frame twice in retrieve.
+        if (!S->packet.ensure(packet_hint_) || !ensure_host_packet(*S))
+            return NVPRORES_ERR_OUT_OF_MEMORY;
+        TRY(code(*S, S->host_packet->dev<uint8_t>(), host_cap(*S)));
         CK(cudaEventRecord(S->done, S->stream.get()));
         queue_.push_back(i);
         next_ = (i + 1) % depth_;
@@ -558,6 +617,37 @@ public:
     }
 
     int retrieve(bool wait, const uint8_t** data, size_t* bytes) override
+    {
+        int i = -1;
+        int e = finish(wait, &i, bytes);
+        if (i >= 0 && (!e || e == NVPRORES_ERR_INVALID_DATA))
+            *data = slots_[i]->host_packet->as<uint8_t>();
+        return e;
+    }
+
+    bool supports_packet_buffers() const override { return true; }
+
+    int retrieve_buffer(bool wait, uint8_t** data, size_t* bytes,
+                        NvProResPacketBuffer** buf) override
+    {
+        int i = -1;
+        int e = finish(wait, &i, bytes);
+        if (e) return e;
+        Slot& S = *slots_[i];
+        PooledPacket* p = new (std::nothrow) PooledPacket;
+        if (!p) return NVPRORES_ERR_OUT_OF_MEMORY;   // the frame is consumed
+        p->pool = packets_;
+        p->buf = std::move(S.host_packet);   // the slot takes another at submit
+        *data = p->buf->as<uint8_t>();
+        *buf = p;
+        return NVPRORES_OK;
+    }
+
+private:
+    // Takes the oldest queued frame (retrieve's rules). *slot is its slot
+    // once the frame is consumed; on NVPRORES_OK and NVPRORES_ERR_INVALID_DATA
+    // its host packet holds *bytes bytes followed by zeroed padding.
+    int finish(bool wait, int* slot, size_t* bytes)
     {
         if (queue_.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
         CK(cudaSetDevice(device_));
@@ -569,29 +659,28 @@ public:
                 return NVPRORES_ERR_AGAIN;
             }
         }
+        *slot = queue_.front();
         queue_.pop_front();   // from here on the frame is consumed
         CK(cudaEventSynchronize(S.done));
         for (int attempt = 0;; attempt++) {
             const uint32_t* res = S.res_host.as<uint32_t>();
             if (res[1]) return (int)res[1];
-            if (res[0] > S.packet.size() || res[0] > S.host_packet.size()) {
+            if (res[0] > S.packet.size() || res[0] > host_cap(S)) {
                 // As in encode(): grow and code again from the planes, which
                 // are still in this slot.
                 if (attempt) return NVPRORES_ERR_CUDA;
-                if (!S.packet.ensure((size_t)res[0] + res[0] / 4) ||
-                    !S.host_packet.ensure(S.packet.size()))
+                if (!S.packet.ensure(grow_hint(res[0])) || !ensure_host_packet(S))
                     return NVPRORES_ERR_OUT_OF_MEMORY;
-                TRY(code(S, S.host_packet.dev<uint8_t>(), S.host_packet.size()));
+                TRY(code(S, S.host_packet->dev<uint8_t>(), host_cap(S)));
                 CK(cudaStreamSynchronize(S.stream.get()));
                 continue;
             }
-            *data = S.host_packet.as<uint8_t>();
+            std::memset(S.host_packet->as<uint8_t>() + res[0], 0, NVPRORES_PACKET_PADDING);
             *bytes = res[0];
             return res[2] ? NVPRORES_ERR_INVALID_DATA : NVPRORES_OK;
         }
     }
 
-private:
     // Everything one frame in flight needs.
     struct Slot {
         Stream stream;
@@ -602,7 +691,10 @@ private:
         DevBuf est, qest, work, work_count, qall, alpha_est, nodes, slot, quant, size, row_size,
             row_start, result, packet;
         DevBuf coeff[3], planes[4];
-        PinnedBuf res_host, host_packet;
+        PinnedBuf res_host;
+        // From packets_; as large as packet plus NVPRORES_PACKET_PADDING.
+        // Null after retrieve_buffer handed it over.
+        std::unique_ptr<PinnedBuf> host_packet;
         StagingImage staging;
         ~Slot()
         {
@@ -751,6 +843,25 @@ private:
     std::deque<int> queue_;             // queued slots, oldest first
     int next_ = 0;                      // slot for the next submit
     cudaStream_t input_stream_ = nullptr;
+    // Packet buffer size every slot grows to before coding: the largest a
+    // slot had to grow to, so a run of large packets regrows (and codes
+    // twice) once per encoder, not once per slot.
+    size_t packet_hint_ = 0;
+    std::shared_ptr<PacketPool> packets_;
+    bool ensure_host_packet(Slot& S)
+    {
+        if (!S.host_packet) S.host_packet = packets_->take();
+        return S.host_packet && S.host_packet->ensure(S.packet.size() + NVPRORES_PACKET_PADDING);
+    }
+    static size_t host_cap(const Slot& S)
+    {
+        return S.host_packet ? S.host_packet->size() - NVPRORES_PACKET_PADDING : 0;
+    }
+    size_t grow_hint(uint32_t need)
+    {
+        packet_hint_ = std::max(packet_hint_, (size_t)need + need / 4);
+        return packet_hint_;
+    }
     ThreadPool pool_;                   // staging copies
 };
 

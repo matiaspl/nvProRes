@@ -128,8 +128,13 @@ Host and FFmpeg wrapper:
     (hwupload, NVDEC) from device memory, 4444 + alpha included
     (yuva444p10); they must be in the primary context (`hwupload` with
     `-filter_hw_device`, not `hwupload_cuda`), and the encoder waits on
-    their stream on the GPU (`nvprores_encoder_set_input_stream`). 1080p
-    with CUDA frames: 243-255 fps, upload included. Not done, on purpose:
+    their stream on the GPU (`nvprores_encoder_set_input_stream`). With 8
+    frames in flight (the default for CUDA frames) the encoder keeps pace
+    with FFmpeg's own `hwupload`: 595-637 fps at 1080p against 651-701
+    for upload alone, and level at 2160p except noisy 4444 + alpha (items 31
+    and 32; [hwupload benchmark](benchmarks/2026-12-06-rtx4000ada-hwupload.md)).
+    With item 31, noisy 4444 + alpha is level too over longer runs.
+    Not done, on purpose:
     `cudaHostRegister` on the encoder's input frames. Upstream pools own
     those buffers and free them without telling the encoder, so it cannot
     unregister them in time; item 20 covers pageable input instead. Still
@@ -142,10 +147,10 @@ Host and FFmpeg wrapper:
 21. [ ] **Decode on clean sources** is level with FFmpeg's SIMD decoder and
     looks transfer-bound; profile it, then apply 18-20 to decode.
 22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
-    157 fps (pageable) to 251 fps (page-locked) with 3 frames in flight;
-    through FFmpeg it runs at 20-25 fps, the same as FFmpeg reading and
-    passing the raw frames with no encode at all. Profiling the alpha
-    kernels can wait until a source delivers frames faster than that.
+    137 fps (pageable) to 251 fps (page-locked) with 3 frames in flight.
+    Through FFmpeg, clean 4444 + alpha from CUDA frames runs at FFmpeg's own
+    upload rate (65 of 66 fps with huge pages); noisy 4444 + alpha is held
+    back by its 33 MB packets (item 31), not by the kernels.
 
 Benchmarking and tooling:
 
@@ -167,11 +172,35 @@ Benchmarking and tooling:
     (`-c:v wrapped_avframe`), so rawvideo benchmarks at 2160p measure FFmpeg,
     not the encoder. `gpu_bench.sh` now prints that floor per case. Use
     longer cases, a source closer to real use, or the library bench to
-    judge the encoder.
+    judge the encoder. Most of that floor is page faults: FFmpeg's rawvideo
+    demuxer allocates every frame afresh and glibc maps 33-66 MB blocks
+    anew each time. `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` lifts FFmpeg's
+    2160p floor from 22 to 75 fps (yuva444p10) and from 85 to 179 fps
+    (yuv422p10), but cuts 1080p hwupload from ~660 to ~245 fps, so
+    `gpu_bench.sh` applies it only with `GPU_BENCH_HUGETLB=1`. The real fix
+    is in FFmpeg (a buffer pool in the rawvideo demuxer), not here.
+31. [x] **Zero-copy encoded packets.** `nvprores_encode_retrieve_buffer`
+    hands the caller the page-locked buffer the GPU wrote (with
+    `NVPRORES_PACKET_PADDING` zero bytes after it) until
+    `nvprores_packet_buffer_release`; released buffers return to a pool
+    shared by the encoder and its outstanding buffers, so release works
+    from any thread and after the encoder is destroyed. The FFmpeg encoder
+    wraps the buffer in the `AVPacket` (and dropped `AV_CODEC_CAP_DR1`).
+    Noisy 2160p 4444 + alpha from CUDA frames over 300 frames: 50-53 →
+    65-68 fps, against 68-70 for FFmpeg's upload alone. Still there: slots
+    of a large-packet stream each allocate a ~41 MB page-locked buffer
+    (24 ms each), a startup cost that 60-frame runs show.
+32. [ ] **Host frames through FFmpeg** stay at 252-271 fps at 1080p (FFmpeg
+    alone: 720-774), bound by the copy into page-locked staging on the
+    encoder thread, and at 2160p 3 frames in flight are slower than one
+    (55-62 against 69 fps). Measure where the 4 vCPUs go (the staging
+    pool competes with FFmpeg's reader), then consider the copy on a
+    worker thread so `submit` returns before it ends.
 
 ## Suggested order
 
-1. Done: items 18-20 on the encoder (2026-12-06).
+1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
+   upload rate (2026-12-06).
 2. Item 8 (with 13) on the encoder, verified on the GPU. Through FFmpeg the
    encoder is host-bound at 2160p, so this pays off in the library API and
    with CUDA frames first.
