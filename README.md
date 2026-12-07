@@ -179,8 +179,9 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   Pass host images and packets in such memory with `NVPRORES_MEMORY_HOST`
   and the CUDA backend transfers them by DMA directly. Memory from
   `cudaHostAlloc` or `cudaHostRegister` works the same way. Ordinary host
-  memory still works, but costs an extra CPU copy through internal
-  page-locked staging.
+  memory still works, but costs an extra CPU copy (images to encode are
+  staged by the CUDA driver; packets to decode and decoded images by the
+  library).
 
 `nvprores_encode` and `nvprores_decode` are synchronous: the packet or
 picture is complete when they return. To keep several frames in flight, set
@@ -214,8 +215,6 @@ while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
   the others. Each frame in flight has its own set of GPU and page-locked
   buffers (made the first time it is needed), so memory grows with
   `queue_depth`. The CPU backend encodes during submit.
-- Copies out of pageable host images run on `threads` CPU threads (0 = up
-  to 8).
 - For device images produced on another CUDA stream,
   `nvprores_encoder_set_input_stream` makes the encoder wait for that
   stream on the GPU. `nvprores_device_of_pointer` tells which device owns a
@@ -373,9 +372,10 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   buffer (device memory or mapped page-locked host memory). There is no
   round trip between layout and entropy coding. A second wait happens only
   when the device packet buffer is too small: it grows, and the frame is
-  coded again. Host transfers of ordinary (pageable) memory go through
-  page-locked staging in bands, so the CPU copy of one band overlaps the
-  DMA of the next.
+  coded again. Images to encode in ordinary (pageable) memory are copied
+  by the CUDA driver, which stages them faster than the library's own
+  staging did; decode transfers go through page-locked staging in bands,
+  so the CPU copy of one band overlaps the DMA of the next.
 - **Rate control, measured on hardware.** `prores_ks` walks the quantisers
   above the profile's range (overquant) one by one until a slice fits its
   budget, and when none fits it stops at 128. Profiled on an RTX 4000 Ada,

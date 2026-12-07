@@ -146,9 +146,8 @@ typedef struct NvProResEncodeParams {
     char vendor[4];      /* default "Lavc" (as FFmpeg) */
     int backend;         /* NVPRORES_BACKEND_* */
     int device;          /* CUDA device ordinal */
-    int threads;         /* CPU worker threads, 0 = all cores. The CUDA backend
-                          * uses them for copies out of pageable host images
-                          * (0 = up to 8). */
+    int threads;         /* CPU backend worker threads, 0 = all cores. The CUDA
+                          * backend does not use them. */
     int queue_depth;     /* frames in flight with nvprores_encode_submit, 1..8
                           * (default 1). The CUDA backend holds one set of
                           * frame buffers per frame in flight. */
