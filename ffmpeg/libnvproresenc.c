@@ -217,8 +217,8 @@ static av_cold int nvpr_encode_init(AVCodecContext* avctx)
         s->format = map_format(avctx->pix_fmt);
     }
     /* auto: CUDA frames keep the GPU busier with more frames at once (one
-     * 1080p frame does not fill it); host frames are limited by the copy
-     * into page-locked memory, which more frames do not help. Measured on
+     * 1080p frame does not fill it); host frames are limited by their copy
+     * to the GPU on this thread, which more frames do not help. Measured on
      * an RTX 4000 Ada: 1080p CUDA frames reach ~90% of FFmpeg's own
      * upload rate at 8, 60-65% at 3. About 30 MB per frame at 1080p, 130 MB
      * at 2160p 4444. */
@@ -393,8 +393,7 @@ static const AVOption options[] = {
     { "cpu", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CPU }, 0, 0, VE, .unit = "backend" },
     { "cuda", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CUDA }, 0, 0, VE, .unit = "backend" },
     { "gpu", "CUDA device index", OFFSET(device), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 64, VE },
-    { "cpu_threads", "CPU threads: the CPU backend's workers, the CUDA backend's copies of "
-      "frames into page-locked memory (0 = all cores / up to 8)", OFFSET(threads),
+    { "cpu_threads", "CPU backend worker threads (0 = all cores)", OFFSET(threads),
       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 256, VE },
     { "frames_in_flight", "frames encoded at once, output is delayed by as many "
       "(0 = auto: 8 for CUDA frames, 3 for host frames)", OFFSET(depth),

@@ -66,8 +66,7 @@ std::unique_ptr<DecoderBackend> create_cpu_decoder(int threads);
 
 // Return nullptr (and set *err) when CUDA is unavailable.
 // queue_depth: frames in flight for submit/retrieve (1..kMaxQueueDepth).
-// threads: CPU threads for staging copies (0 = up to 8).
-std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device, int threads,
+std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device,
                                                     int queue_depth, int* err);
 std::unique_ptr<DecoderBackend> create_cuda_decoder(int device, int* err);
 int cuda_device_count();

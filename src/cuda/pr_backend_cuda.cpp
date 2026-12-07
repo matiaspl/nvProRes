@@ -20,10 +20,13 @@
  * the GPU: work queued on the legacy default stream, or on the stream given
  * with nvprores_encoder_set_input_stream, before the encode call.
  *
- * Host images and packets that are not page-locked go through page-locked
- * staging buffers, copied in bands so the CPU copy of one band overlaps the
- * DMA of the previous one. Page-locked caller buffers (nvprores_host_alloc,
- * cudaHostAlloc, cudaHostRegister) are transferred directly.
+ * Host images to encode are copied by the driver, which stages pageable
+ * memory itself (faster than our own staging was). Packets to decode and
+ * decoded host images that are not page-locked go through page-locked
+ * staging buffers, copied in bands so the CPU copy of one band overlaps
+ * the DMA of the previous one. Page-locked caller buffers
+ * (nvprores_host_alloc, cudaHostAlloc, cudaHostRegister) are transferred
+ * directly.
  *
  * The fixed part of each frame is recorded once as a CUDA graph and
  * replayed; any change of parameters or buffers records it again. Set
@@ -31,7 +34,6 @@
  */
 #include "pr_backend.h"
 #include "pr_cuda.h"
-#include "pr_threads.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -40,7 +42,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <thread>
 #include <vector>
 
 namespace nvpr {
@@ -371,42 +372,12 @@ public:
         return true;
     }
 
-    // pool, if given, splits the CPU copy into page-locked memory across
-    // threads (a band at a time, so the copy still overlaps the DMA).
-    int upload(const ImageDesc& src, cudaStream_t s, ThreadPool* pool = nullptr)
+    // Pageable images go to the driver as they are: its own staged copy
+    // beat ours (page-locked staging, copied in bands by a thread pool) by
+    // 25-45% through FFmpeg and 5-30% in the library (RTX 4000 Ada,
+    // 4 vCPUs), with less memory traffic competing with the caller.
+    int upload(const ImageDesc& src, cudaStream_t s)
     {
-        if (!image_pinned(src) && host_.ensure(total_)) {
-            const int h = src.height, band = (h + kBands - 1) / kBands;
-            size_t row_bytes = 0;
-            for (int i = 0; i < planes_; i++)
-                row_bytes += (size_t)plane_row_bytes(src.format, src.width, i);
-            // below ~256 KB per band the threads cost more than they save
-            const int parts = pool && row_bytes * band >= ((size_t)256 << 10)
-                                  ? std::min(pool->size(), band) : 1;
-            for (int y0 = 0; y0 < h; y0 += band) {
-                const int rows = std::min(band, h - y0);
-                auto copy_rows = [&](int part) {
-                    const int a = rows * part / parts, b = rows * (part + 1) / parts;
-                    for (int i = 0; i < planes_; i++) {
-                        const size_t rb = (size_t)plane_row_bytes(src.format, src.width, i);
-                        uint8_t* stage = host_.as<uint8_t>() + offset_[i] + (size_t)y0 * pitch_[i];
-                        for (int y = a; y < b; y++)
-                            std::memcpy(stage + (size_t)y * pitch_[i],
-                                        src.data[i] + (size_t)(y0 + y) * src.linesize[i], rb);
-                    }
-                };
-                if (parts > 1)
-                    pool->parallel_for(parts, copy_rows);
-                else
-                    copy_rows(0);
-                for (int i = 0; i < planes_; i++) {
-                    uint8_t* stage = host_.as<uint8_t>() + offset_[i] + (size_t)y0 * pitch_[i];
-                    CK(cudaMemcpyAsync(desc_.data[i] + (size_t)y0 * pitch_[i], stage,
-                                       (size_t)rows * pitch_[i], cudaMemcpyHostToDevice, s));
-                }
-            }
-            return NVPRORES_OK;
-        }
         for (int i = 0; i < planes_; i++)
             CK(cudaMemcpy2DAsync(desc_.data[i], (size_t)desc_.linesize[i], src.data[i],
                                  (size_t)src.linesize[i],
@@ -485,18 +456,10 @@ size_t initial_packet_bytes(const EncGeom& g)
     return std::min(max_frame_size(g), (size_t)4 << 20);
 }
 
-// Staging copies use at most this many threads unless params.threads asks
-// for more.
-int staging_threads(int threads)
-{
-    if (threads > 0) return threads;
-    return (int)std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
-}
-
 class CudaEncoder final : public EncoderBackend {
 public:
-    CudaEncoder(const EncoderConfig& cfg, int device, int threads, int depth)
-        : cfg_(cfg), device_(device), depth_(depth), pool_(staging_threads(threads))
+    CudaEncoder(const EncoderConfig& cfg, int device, int depth)
+        : cfg_(cfg), device_(device), depth_(depth)
     {
         slots_.resize(depth);
     }
@@ -792,7 +755,7 @@ private:
         ImageDesc src = img;
         if (!img_device) {
             if (!S.staging.ensure(img.format, img.width, img.height)) return NVPRORES_ERR_OUT_OF_MEMORY;
-            TRY(S.staging.upload(img, s, &pool_));
+            TRY(S.staging.upload(img, s));
             src = S.staging.desc();
         }
         gpu::launch_unpack(src, S.params.planes, cfg_.g.height, s);
@@ -862,7 +825,6 @@ private:
         packet_hint_ = std::max(packet_hint_, (size_t)need + need / 4);
         return packet_hint_;
     }
-    ThreadPool pool_;                   // staging copies
 };
 
 // ------------------------------------------------------------- decoder
@@ -1009,12 +971,12 @@ bool select_device(int device, int* err)
 
 } // namespace
 
-std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device, int threads,
+std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig& cfg, int device,
                                                     int queue_depth, int* err)
 {
     if (!select_device(device, err)) return nullptr;
     queue_depth = std::min(std::max(queue_depth, 1), kMaxQueueDepth);
-    std::unique_ptr<CudaEncoder> enc(new CudaEncoder(cfg, device, threads, queue_depth));
+    std::unique_ptr<CudaEncoder> enc(new CudaEncoder(cfg, device, queue_depth));
     int e = enc->init();
     if (err) *err = e;
     if (e) return nullptr;

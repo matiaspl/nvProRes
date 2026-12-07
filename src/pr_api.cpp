@@ -215,7 +215,7 @@ NvProResEncoder* nvprores_encoder_create(const NvProResEncodeParams* p, int inpu
     int backend = p->backend;
     if (backend == NVPRORES_BACKEND_AUTO || backend == NVPRORES_BACKEND_CUDA) {
         int ce = 0;
-        enc->impl = create_cuda_encoder(enc->cfg, p->device, p->threads, enc->queue_depth, &ce);
+        enc->impl = create_cuda_encoder(enc->cfg, p->device, enc->queue_depth, &ce);
         if (enc->impl) {
             enc->backend = NVPRORES_BACKEND_CUDA;
         } else if (backend == NVPRORES_BACKEND_CUDA) {

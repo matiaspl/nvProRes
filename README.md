@@ -92,6 +92,9 @@ Point-in-time measurements, each tied to a commit and a machine:
   CUDA frames at 88-103% of FFmpeg's own hwupload rate (1080p HQ
   595-637 fps); with packets handed over without a copy, noisy 2160p
   4444 + alpha too (65-68 of 68-70 fps over 300 frames)
+- [2026-12-07, RTX 4000 Ada, host frames](docs/benchmarks/2026-12-07-rtx4000ada-host-frames.md):
+  pageable images copied by the CUDA driver instead of the library's
+  staging; host frames through FFmpeg 1080p HQ 274 → 380-420 fps
 
 Summary of the later run, through FFmpeg 9.1 on 4 vCPUs, packets
 byte-identical to `prores_ks` in every case:
@@ -179,8 +182,9 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   Pass host images and packets in such memory with `NVPRORES_MEMORY_HOST`
   and the CUDA backend transfers them by DMA directly. Memory from
   `cudaHostAlloc` or `cudaHostRegister` works the same way. Ordinary host
-  memory still works, but costs an extra CPU copy through internal
-  page-locked staging.
+  memory still works, but costs an extra CPU copy (images to encode are
+  staged by the CUDA driver; packets to decode and decoded images by the
+  library).
 
 `nvprores_encode` and `nvprores_decode` are synchronous: the packet or
 picture is complete when they return. To keep several frames in flight, set
@@ -214,8 +218,6 @@ while (nvprores_encode_pending(enc)) { /* retrieve the rest */ }
   the others. Each frame in flight has its own set of GPU and page-locked
   buffers (made the first time it is needed), so memory grows with
   `queue_depth`. The CPU backend encodes during submit.
-- Copies out of pageable host images run on `threads` CPU threads (0 = up
-  to 8).
 - For device images produced on another CUDA stream,
   `nvprores_encoder_set_input_stream` makes the encoder wait for that
   stream on the GPU. `nvprores_device_of_pointer` tells which device owns a
@@ -264,9 +266,13 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 - The encoder keeps `-frames_in_flight` frames in the library at once, so its
   packets come out that many frames late (`AV_CODEC_CAP_DELAY`). The default
   is 8 for CUDA frames, whose encode needs several frames at once to keep
-  the GPU busy, and 3 for host frames, which are limited by the copy into
-  page-locked memory. Each frame costs GPU memory: about 30 MB at 1080p HQ,
-  130 MB at 2160p 4444 + alpha.
+  the GPU busy, and 3 for host frames, which are limited by the copy to the
+  GPU on FFmpeg's encoder thread. Each frame costs GPU memory: about 30 MB
+  at 1080p HQ, 130 MB at 2160p 4444 + alpha.
+- Host frames are copied to the GPU on FFmpeg's encoder thread. From a host
+  source it is faster to upload first (`-vf format=<source format>,hwupload`
+  as below), which moves that copy to FFmpeg's filter thread: 1080p HQ
+  599-682 fps against 380-435 (RTX 4000 Ada, 4 vCPUs).
 - With an FFmpeg built with CUDA (`ffnvcodec`), the encoder also takes CUDA
   frames, for example from `hwupload` or NVDEC, and encodes them where they
   are. They must be in the primary CUDA context, so upload with `hwupload`
@@ -373,9 +379,10 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   buffer (device memory or mapped page-locked host memory). There is no
   round trip between layout and entropy coding. A second wait happens only
   when the device packet buffer is too small: it grows, and the frame is
-  coded again. Host transfers of ordinary (pageable) memory go through
-  page-locked staging in bands, so the CPU copy of one band overlaps the
-  DMA of the next.
+  coded again. Images to encode in ordinary (pageable) memory are copied
+  by the CUDA driver, which stages them faster than the library's own
+  staging did; decode transfers go through page-locked staging in bands,
+  so the CPU copy of one band overlaps the DMA of the next.
 - **Rate control, measured on hardware.** `prores_ks` walks the quantisers
   above the profile's range (overquant) one by one until a slice fits its
   budget, and when none fits it stops at 128. Profiled on an RTX 4000 Ada,

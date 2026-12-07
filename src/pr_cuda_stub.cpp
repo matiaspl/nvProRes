@@ -6,7 +6,7 @@
 
 namespace nvpr {
 
-std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig&, int, int, int, int* err)
+std::unique_ptr<EncoderBackend> create_cuda_encoder(const EncoderConfig&, int, int, int* err)
 {
     if (err) *err = NVPRORES_ERR_NO_DEVICE;
     return nullptr;

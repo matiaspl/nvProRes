@@ -139,11 +139,11 @@ Host and FFmpeg wrapper:
     those buffers and free them without telling the encoder, so it cannot
     unregister them in time; item 20 covers pageable input instead. Still
     open: a custom `get_buffer2` in the decoder (with the decoder round).
-20. [~] **Multi-threaded staging copies.** Done for the encoder: each band
-    of the copy into page-locked staging is split across a thread pool
-    (`threads`, 0 = up to 8), still overlapping the DMA of the previous
-    band. One-at-a-time 2160p pageable encode: 77 → 127 fps. The decoder's
-    download copy is still one thread.
+20. [~] **Multi-threaded staging copies.** Done for the encoder, then
+    superseded by item 32: the CUDA driver's own staging of pageable
+    images is faster still, so the encoder's staging and thread pool are
+    gone. The decoder's download copy is still one thread through
+    page-locked staging; try the driver's copy there too (item 21).
 21. [ ] **Decode on clean sources** is level with FFmpeg's SIMD decoder and
     looks transfer-bound; profile it, then apply 18-20 to decode.
 22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
@@ -190,12 +190,17 @@ Benchmarking and tooling:
     65-68 fps, against 68-70 for FFmpeg's upload alone. Still there: slots
     of a large-packet stream each allocate a ~41 MB page-locked buffer
     (24 ms each), a startup cost that 60-frame runs show.
-32. [ ] **Host frames through FFmpeg** stay at 252-271 fps at 1080p (FFmpeg
-    alone: 720-774), bound by the copy into page-locked staging on the
-    encoder thread, and at 2160p 3 frames in flight are slower than one
-    (55-62 against 69 fps). Measure where the 4 vCPUs go (the staging
-    pool competes with FFmpeg's reader), then consider the copy on a
-    worker thread so `submit` returns before it ends.
+32. [x] **Host frames through FFmpeg.** The encoder thread spent ~1 ms per
+    1080p frame copying into page-locked staging, serialised with FFmpeg's
+    reading by memory traffic; more copy threads did not help. Pageable
+    images now go to `cudaMemcpy2DAsync` as they are, and the driver
+    stages them faster: 1080p HQ 274 → 380-420 fps, 2160p HQ clean 60 →
+    90 (FFmpeg alone: 93), library pageable rows up 3-24%. A library
+    thread for the copy, so submit returns at once, was slower on 4 vCPUs
+    (334-373 against 434-443 fps) and was not kept. Host frames still
+    reach only 52-58% of FFmpeg alone at 1080p; uploading with `hwupload`
+    first reaches 599-682 fps, and the README says so
+    ([benchmark](benchmarks/2026-12-07-rtx4000ada-host-frames.md)).
 
 ## Suggested order
 
