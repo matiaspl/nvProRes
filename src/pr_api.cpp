@@ -35,7 +35,10 @@ struct NvProResEncoder {
 struct NvProResDecoder {
     int backend = NVPRORES_BACKEND_CPU;
     int precision = 0;
+    int queue_depth = 1;
     std::unique_ptr<DecoderBackend> impl;
+    std::deque<void*> opaque;   // frames submitted and not yet retrieved
+    std::deque<int> done;       // backends without submit/retrieve: results
     DecLayout layout;
 };
 
@@ -453,7 +456,9 @@ int nvprores_decoder_set_precision(NvProResDecoder* dec, int bits)
     return NVPRORES_OK;
 }
 
-int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size, const NvProResImage* out)
+// Parses the packet into dec->layout and checks the output against it.
+static int decode_prepare(NvProResDecoder* dec, const uint8_t* data, size_t size,
+                          const NvProResImage* out, int* prec)
 {
     if (!dec || !data || !image_ok(out)) return NVPRORES_ERR_INVALID_PARAMETER;
     int e = parse_frame(data, size, &dec->layout);
@@ -462,10 +467,74 @@ int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size, cons
     if (out->width != lay.width || out->height != lay.height) return NVPRORES_ERR_INVALID_PARAMETER;
     FormatInfo fi = format_info(out->format);
     if ((fi.chroma_444 == 1) != (lay.chroma_444 != 0)) return NVPRORES_ERR_UNSUPPORTED_FORMAT;
-    int prec = dec->precision ? dec->precision : (lay.chroma_444 ? 12 : 10);
-    bool dev = out->memory == NVPRORES_MEMORY_DEVICE;
-    if (dev && dec->backend != NVPRORES_BACKEND_CUDA) return NVPRORES_ERR_NOT_IMPLEMENTED;
-    return dec->impl->decode(data, size, lay, prec, to_desc(out), dev);
+    *prec = dec->precision ? dec->precision : (lay.chroma_444 ? 12 : 10);
+    if (out->memory == NVPRORES_MEMORY_DEVICE && dec->backend != NVPRORES_BACKEND_CUDA)
+        return NVPRORES_ERR_NOT_IMPLEMENTED;
+    return NVPRORES_OK;
+}
+
+int nvprores_decode(NvProResDecoder* dec, const uint8_t* data, size_t size, const NvProResImage* out)
+{
+    if (dec && !dec->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
+    int prec = 0;
+    int e = decode_prepare(dec, data, size, out, &prec);
+    if (e) return e;
+    return dec->impl->decode(data, size, dec->layout, prec, to_desc(out),
+                             out->memory == NVPRORES_MEMORY_DEVICE);
+}
+
+int nvprores_decoder_set_queue_depth(NvProResDecoder* dec, int depth)
+{
+    if (!dec || depth < 1 || depth > kMaxQueueDepth || !dec->opaque.empty())
+        return NVPRORES_ERR_INVALID_PARAMETER;
+    dec->queue_depth = depth;
+    return NVPRORES_OK;
+}
+
+int nvprores_decode_submit(NvProResDecoder* dec, const uint8_t* data, size_t size,
+                           const NvProResImage* out, void* opaque)
+{
+    if (dec && (int)dec->opaque.size() >= dec->queue_depth) return NVPRORES_ERR_AGAIN;
+    int prec = 0;
+    int e = decode_prepare(dec, data, size, out, &prec);
+    if (e) return e;
+    const bool dev = out->memory == NVPRORES_MEMORY_DEVICE;
+    try {
+        dec->opaque.push_back(opaque);   // reserve first: no throw after submit
+        if (dec->impl->supports_async()) {
+            e = dec->impl->submit(data, size, dec->layout, prec, to_desc(out), dev, dec->queue_depth);
+        } else {
+            dec->done.push_back(0);
+            dec->done.back() = dec->impl->decode(data, size, dec->layout, prec, to_desc(out), dev);
+            e = NVPRORES_OK;
+        }
+    } catch (const std::bad_alloc&) {
+        e = NVPRORES_ERR_OUT_OF_MEMORY;
+    }
+    if (e) dec->opaque.pop_back();
+    return e;
+}
+
+int nvprores_decode_retrieve(NvProResDecoder* dec, int wait, void** opaque)
+{
+    if (opaque) *opaque = nullptr;
+    if (!dec || dec->opaque.empty()) return NVPRORES_ERR_INVALID_PARAMETER;
+    int e;
+    if (dec->impl->supports_async()) {
+        e = dec->impl->retrieve(wait != 0);
+        if (e == NVPRORES_ERR_AGAIN) return e;
+    } else {
+        e = dec->done.front();
+        dec->done.pop_front();
+    }
+    if (opaque) *opaque = dec->opaque.front();
+    dec->opaque.pop_front();
+    return e;
+}
+
+int nvprores_decode_pending(const NvProResDecoder* dec)
+{
+    return dec ? (int)dec->opaque.size() : 0;
 }
 
 } // extern "C"

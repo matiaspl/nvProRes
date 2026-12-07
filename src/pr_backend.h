@@ -59,6 +59,19 @@ public:
     virtual ~DecoderBackend() = default;
     virtual int decode(const uint8_t* packet, size_t size, const DecLayout& lay, int precision,
                        const ImageDesc& out, bool out_device) = 0;
+
+    // Frames in flight (nvprores_decode_submit/retrieve), as for the
+    // encoder: backends returning false get a synchronous emulation in the
+    // API layer, which enforces the queue depth.
+    virtual bool supports_async() const { return false; }
+    virtual int submit(const uint8_t* packet, size_t size, const DecLayout& lay, int precision,
+                       const ImageDesc& out, bool out_device, int depth)
+    {
+        return NVPRORES_ERR_NOT_IMPLEMENTED;
+    }
+    // The oldest queued frame's result; NVPRORES_ERR_AGAIN (still queued)
+    // with wait false while it is not finished.
+    virtual int retrieve(bool wait) { return NVPRORES_ERR_NOT_IMPLEMENTED; }
 };
 
 std::unique_ptr<EncoderBackend> create_cpu_encoder(const EncoderConfig& cfg, int threads);

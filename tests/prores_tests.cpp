@@ -604,6 +604,53 @@ void test_async()
             nvprores_packet_buffer_release(held[i].first);
         }
     }
+    // decode frames in flight on the CPU backend (emulated): same frames,
+    // same order, the queue rules
+    {
+        NvProResDecoder* dec = nvprores_decoder_create(NVPRORES_BACKEND_CPU, 0, 0, &e);
+        CHECK(nvprores_decoder_set_queue_depth(dec, 0) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  nvprores_decoder_set_queue_depth(dec, 9) == NVPRORES_ERR_INVALID_PARAMETER &&
+                  nvprores_decoder_set_queue_depth(dec, 2) == 0,
+              "decoder queue depth");
+        CHECK(nvprores_decode_retrieve(dec, 1, nullptr) == NVPRORES_ERR_INVALID_PARAMETER,
+              "decode retrieve empty");
+        std::vector<Buf> outs;
+        outs.reserve(n);   // images point into each Buf
+        for (int i = 0; i < n; i++) outs.emplace_back(NVPRORES_FMT_YUV422P10, w, h);
+        int got = 0;
+        for (int i = 0; i < n; i++) {
+            if (nvprores_decode_pending(dec) == 2) {
+                void* op = nullptr;
+                CHECK(nvprores_decode_retrieve(dec, 1, &op) == 0 && op == (void*)(intptr_t)(got + 1),
+                      "decode retrieve %d", got);
+                got++;
+            }
+            CHECK(nvprores_decode_submit(dec, ref[i].data(), ref[i].size(), &outs[i].img,
+                                         (void*)(intptr_t)(i + 1)) == 0,
+                  "decode submit %d", i);
+            if (nvprores_decode_pending(dec) == 2) {
+                CHECK(nvprores_decode_submit(dec, ref[i].data(), ref[i].size(), &outs[i].img, nullptr) ==
+                          NVPRORES_ERR_AGAIN,
+                      "decode submit on a full queue");
+                CHECK(nvprores_decode(dec, ref[i].data(), ref[i].size(), &outs[i].img) ==
+                          NVPRORES_ERR_INVALID_PARAMETER,
+                      "sync decode while queued");
+                CHECK(nvprores_decoder_set_queue_depth(dec, 3) == NVPRORES_ERR_INVALID_PARAMETER,
+                      "depth change while queued");
+            }
+        }
+        while (nvprores_decode_pending(dec)) {
+            void* op = nullptr;
+            CHECK(nvprores_decode_retrieve(dec, 1, &op) == 0 && op == (void*)(intptr_t)(got + 1),
+                  "decode retrieve %d", got);
+            got++;
+        }
+        for (int i = 0; i < n; i++) {
+            Buf sync(NVPRORES_FMT_YUV422P10, w, h);
+            CHECK(decode(ref[i], sync.img) == 0 && sync.mem == outs[i].mem, "decode async frame %d", i);
+        }
+        nvprores_decoder_destroy(dec);
+    }
     // wrong-size image: rejected without queueing
     enc = nvprores_encoder_create(&p, NVPRORES_FMT_YUV422P10, &e);
     Buf small(NVPRORES_FMT_YUV422P10, w / 2, h);
