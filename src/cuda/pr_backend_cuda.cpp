@@ -962,7 +962,10 @@ private:
             size_t n = (p == 3 && !alpha) ? 0
                                           : (size_t)gpu::plane_stride(widths[p]) * h * sizeof(uint16_t);
             if (n != S.plane_bytes[p]) {
+                // Nothing is allocated from here until the new plane is: if
+                // that fails, a retry at the old geometry must allocate again.
                 S.planes[p].release();
+                S.plane_bytes[p] = 0;
                 if (n && !S.planes[p].ensure_zeroed(n, s)) return NVPRORES_ERR_OUT_OF_MEMORY;
                 S.plane_bytes[p] = n;
             }

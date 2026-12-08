@@ -432,9 +432,21 @@ __global__ void k_oq_bound_all(EncParams P, int q0, int n)
 // and never reads it. Whatever the timing, only estimates that cannot
 // matter are skipped, so the result is the same. The coarse items (every
 // OQ_COARSE-th quantiser) come first so that most fits are known early.
+__device__ __forceinline__ int ld_relaxed_gpu(const int* p)
+{
+    // Other warps lower this word with atomicMin while the kernel runs, so a
+    // plain or cache-hinted load (__ldcg) would be a data race. A relaxed
+    // load at device scope is not (CUDA memory model, PTX ld.relaxed.gpu,
+    // sm_70 and up; the build targets 75 and up). It orders nothing: a stale
+    // value is only larger than the fit, which costs an estimate nobody reads.
+    unsigned v;
+    asm volatile("ld.relaxed.gpu.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return (int)v;
+}
+
 __device__ __forceinline__ bool oq_skip(const EncParams& P, int si, int j)
 {
-    return j > __ldcg(P.oq_fit + si);
+    return j > ld_relaxed_gpu(P.oq_fit + si);
 }
 
 // After plane estimate (si, j) of `bits`: add it to the item's sum. The
