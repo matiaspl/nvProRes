@@ -232,10 +232,16 @@ Benchmarking and tooling:
     stages them faster: 1080p HQ 274 → 380-420 fps, 2160p HQ clean 60 →
     90 (FFmpeg alone: 93), library pageable rows up 3-24%. A library
     thread for the copy, so submit returns at once, was slower on 4 vCPUs
-    (334-373 against 434-443 fps) and was not kept. Host frames still
-    reach only 52-58% of FFmpeg alone at 1080p; uploading with `hwupload`
-    first reaches 599-682 fps, and the README says so
-    ([benchmark](benchmarks/2026-12-07-rtx4000ada-host-frames.md)).
+    (334-373 against 434-443 fps) and was not kept
+    ([benchmark](benchmarks/2026-12-07-rtx4000ada-host-frames.md)). That
+    run's "52-58% of FFmpeg alone" was mostly short runs paying 0.17-0.3 s
+    of CUDA context creation: over 4,800 frames host frames reach 72-86%
+    of FFmpeg alone at 1080p, and 72-88% at 2160p with huge pages
+    ([long runs](benchmarks/2026-12-07-rtx4000ada-long-runs.md)). The rest
+    is the copy on FFmpeg's encoder thread. Page-locking FFmpeg's frame
+    buffers instead costs more than the copy per frame, and caching the
+    registration of pooled buffers is unsafe: FFmpeg can free them
+    unseen, and CUDA then copies stale pages from a reused address.
 
 ## Suggested order
 
