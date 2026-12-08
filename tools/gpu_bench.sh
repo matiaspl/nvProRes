@@ -14,7 +14,9 @@
 #   4. correctness: ctest, prores_gpu_tests verify (real GPU vs CPU),
 #      FFmpeg parity through the CUDA backend, ffmpeg/test_wrapper.sh
 #   5. speed: library API (prores_gpu_tests bench) and, inside one FFmpeg
-#      binary, prores_cuda against prores_ks / prores on the same frames
+#      binary, prores_cuda against prores_ks / prores on the same frames,
+#      with the GPU kernel time per frame of each case's prores_cuda encode
+#      and decode (an nsys trace) next to the wall time per frame
 # The summary is written to $workdir/report.txt.
 #
 # Needs: an NVIDIA driver, git, cmake >= 3.18, g++, make, nasm, pkg-config,
@@ -25,7 +27,8 @@
 # (Fedora 44: gcc 16 and glibc 2.43 against CUDA 13.1).
 #
 # GPU_BENCH_CASES="hq_1080 hq_1080_clean ..." runs only those FFmpeg cases;
-# GPU_BENCH_SKIP_CHECKS=1 skips the correctness stage.
+# GPU_BENCH_SKIP_CHECKS=1 skips the correctness stage; GPU_BENCH_NO_NSYS=1
+# skips the nsys passes (they also need `nsys`, from PATH or next to nvcc).
 #
 # GPU_BENCH_DRY=1 runs everything without a GPU (the CUDA rows then fail);
 # it exists to test this script.
@@ -192,18 +195,26 @@ shm=/dev/shm/nvprores_bench
 [ -d /dev/shm ] || shm=$work/tmp
 mkdir -p "$shm"
 trap 'rm -rf "$shm"' EXIT
+nsys=
+if [ -z "${GPU_BENCH_NO_NSYS:-}" ]; then
+    nsys=$(command -v nsys || true)
+    [ -n "$nsys" ] || { [ -x "$(dirname "$nvcc")/nsys" ] && nsys=$(dirname "$nvcc")/nsys; }
+fi
+say "nsys: ${nsys:-none (GPU kernel times skipped)}"
 # ffrun FRAMES ffmpeg-args... runs FFmpeg with -benchmark and -progress. It
 # sets $rtime (wall seconds) and succeeds only if FFmpeg exited 0, printed
 # its rtime line and wrote exactly FRAMES frames. The caller's count is what
 # a rate is divided by, so a run that stopped short (a shorter input, an
 # error after the first frames) would otherwise read as a fast one. On
-# failure $ffwhy says why.
+# failure $ffwhy says why. $ffpre, if set, is a command FFmpeg runs under
+# (the nsys passes).
+ffpre=
 ffrun() {
     local want=$1 out rc got
     shift
     rtime= ffwhy=
     : > "$shm/progress"
-    out=$($ff -hide_banner -nostdin -benchmark -progress "$shm/progress" "$@" 2>&1)
+    out=$($ffpre $ff -hide_banner -nostdin -benchmark -progress "$shm/progress" "$@" 2>&1)
     rc=$?
     got=$(sed -n 's/^frame=//p' "$shm/progress" | tail -1)
     rtime=$(printf '%s\n' "$out" | sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p' | tail -1)
@@ -216,8 +227,45 @@ ffrun() {
 timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  (rtime)", or why the run is not a sample
     local frames=$1
     shift
+    rm -f "$shm/rtime.last"
     ffrun "$frames" "$@" || { printf "    failed (%s)" "$ffwhy"; return; }
+    printf '%s' "$rtime" > "$shm/rtime.last"   # for wall_ms: timeit runs in a subshell
     awk -v f="$frames" -v t="$rtime" 'BEGIN { printf "%8.1f fps  (%.2f s)", f / t, t }'
+}
+wall_ms() {   # wall_ms FRAMES -> the last timeit's wall time per frame in ms (nothing if it failed)
+    [ -s "$shm/rtime.last" ] || return 0
+    awk -v f="$1" -v t="$(cat "$shm/rtime.last")" 'BEGIN { printf "%.3f", 1000 * t / f }'
+}
+# nsys_total REPORT FILE -> the sum of the "Total Time (ns)" column of an
+# nsys stats report (0 if the trace has none of that kind of work)
+nsys_total() {
+    $nsys stats -q --force-export=true -r "$1" -f csv "$2" 2>/dev/null |
+        python3 -c 'import csv, sys
+print(sum(float(r["Total Time (ns)"]) for r in csv.DictReader(sys.stdin)))' 2>/dev/null || echo 0
+}
+# gpu_ms FRAMES WALL_MS ffmpeg-args... -> the GPU time per frame of an nsys
+# trace of that FFmpeg command (it must write FRAMES frames): kernels, and
+# the copies (kernel time is no use for a case limited by PCIe). WALL_MS is
+# the wall time per frame of the same case measured without the profiler,
+# so the kernels' share of it tells a GPU-bound case from a host-bound one.
+# Kernels and copies of frames in flight overlap, so the share can pass
+# 100%; a low share means the GPU waits for the host. (Not measured:
+# the library bench, which runs many modes in one process.)
+gpu_ms() {
+    local frames=$1 wall=$2 rep=$logs/nsys-gpu.nsys-rep kern copy ffpre
+    shift 2
+    [ -n "$nsys" ] || { printf "n/a (no nsys)"; return; }
+    rm -f "$rep" "${rep%.nsys-rep}.sqlite"
+    ffpre="$nsys profile -t cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node -o ${rep%.nsys-rep} -f true --stats=false"
+    ffrun "$frames" "$@" || { printf "failed (%s)" "$ffwhy"; return; }
+    kern=$(nsys_total cuda_gpu_kern_sum "$rep")
+    copy=$(nsys_total cuda_gpu_mem_time_sum "$rep")
+    rm -f "$rep" "${rep%.nsys-rep}.sqlite"
+    case $kern in 0|0.0|"") printf "failed (no kernels in the trace)"; return ;; esac
+    awk -v k="$kern" -v c="$copy" -v f="$frames" -v w="${wall:-0}" 'BEGIN {
+        k = k / 1e6 / f; c = c / 1e6 / f
+        if (w > 0) printf "kernels %.3f ms (%.0f%% of the %.2f ms wall time), copies %.3f ms per frame", k, 100 * k / w, w, c
+        else printf "kernels %.3f ms, copies %.3f ms per frame", k, c }'
 }
 secs() {   # secs ffmpeg-args... -> prints the wall time of a run of one frame
     ffrun 1 "$@" || { printf "failed (%s)" "$ffwhy"; return; }
@@ -249,6 +297,8 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     say "     prores_ks (FFmpeg)         $(timeit "$slow" $in -frames:v "$slow" -c:v prores_ks $opts -f null -)  ($slow frames)"
     say "     prores_cuda -backend cpu   $(timeit "$slow" $in -frames:v "$slow" -c:v prores_cuda -backend cpu $opts -f null -)  ($slow frames)"
     say "     prores_cuda -backend cuda  $(timeit "$runs" $loop -c:v prores_cuda -backend cuda $opts -f null -)"
+    local enc_wall dec_wall
+    enc_wall=$(wall_ms "$runs")
     say "       ... -frames_in_flight 1  $(timeit "$runs" $loop -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
     if [ -n "$ff_cuda" ]; then
         # uploaded as they are: a conversion would add a swscale pass
@@ -256,6 +306,7 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
         say "     FFmpeg alone + hwupload    $(timeit "$runs" $hw -c:v wrapped_avframe -f null -)  (reading and uploading, no encode)"
         say "     prores_cuda, CUDA frames   $(timeit "$runs" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
+    say "     GPU time of that encode:   $(gpu_ms "$frames" "$enc_wall" $in -c:v prores_cuda -backend cuda $opts -f null -)  (nsys, one pass over the source)"
     say "     one-frame wall time (start-up, the frame, drain): FFmpeg alone $(secs $in -frames:v 1 -c:v wrapped_avframe -f null -), prores_cuda $(secs $in -frames:v 1 -c:v prores_cuda -backend cuda $opts -f null -)"
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov" "$dec"
@@ -284,6 +335,8 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     say "     prores -cpuflags 0 (C)     $(timeit "$dn" -cpuflags 0 -i "$dec" -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$dn" -c:v prores_cuda -backend cpu -i "$dec" -f null -)"
     say "     prores_cuda -backend cuda  $(timeit $((dn * (dl + 1))) -c:v prores_cuda -backend cuda -stream_loop "$dl" -i "$dec" -f null -)"
+    dec_wall=$(wall_ms $((dn * (dl + 1))))
+    say "     GPU time of that decode:   $(gpu_ms "$dn" "$dec_wall" -c:v prores_cuda -backend cuda -i "$dec" -f null -)  (nsys, one pass over the packets)"
     say "     one-frame wall time (start-up, the frame, drain): prores $(secs -i "$dec" -frames:v 1 -f null -), prores_cuda $(secs -c:v prores_cuda -backend cuda -i "$dec" -frames:v 1 -f null -)"
     rm -f "$dec"
 }
