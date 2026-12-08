@@ -7,8 +7,10 @@
  *   prores_gpu_tests bench [WxH] [frames] [yuv422p10|yuva444p10]
  *
  * Needs a CUDA device. tools/gpu_bench.sh also runs `verify` with
- * NVPRORES_CUDA_GRAPHS=0 and with NVPRORES_CUDA_PACKET_BYTES=4096 (every
- * encoder then takes the regrow-and-recode path on its first frame).
+ * NVPRORES_CUDA_GRAPHS=0, with NVPRORES_CUDA_PACKET_BYTES=4096 (every
+ * encoder then takes the regrow-and-recode path on its first frame) and with
+ * NVPRORES_CUDA_DECODE_CHUNK_SLICES=3 (the decoder then works in chunks of 3
+ * slices, as it does on its own for frames too large for the L2 cache).
  */
 #include "nvprores.h"
 

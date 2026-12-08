@@ -206,28 +206,42 @@ struct BitReader {
     PR_HD void init(const uint8_t* b, uint32_t bytes)
     {
         buf = b; size = bytes; next = 0; pos = 0; cache = 0; cbits = 0;
+#ifdef __CUDA_ARCH__
+        prefetch();
+#endif
         refill();
     }
+    // Device: the aligned word at buf + next, loaded as soon as the one
+    // before it is taken, so that its latency is spent decoding the cached
+    // bits.
+    uint32_t nw;
+    bool have;
+#ifdef __CUDA_ARCH__
+    PR_HD void prefetch()
+    {
+        have = next + 4 <= size && (((uintptr_t)buf + next) & 3) == 0;
+        if (have) nw = __ldg(reinterpret_cast<const uint32_t*>(buf + next));
+    }
+#endif
     PR_HD void refill()
     {
 #ifdef __CUDA_ARCH__
-        // Device: keep at least 33 bits (all show32 and get need), loading
+        // Device: keep at least 33 bits (all show32 and get need), taking
         // whole aligned 32-bit words where possible. A byte at a time made
         // the entropy decoder's serial chain, one thread per slice plane,
         // several loads per codeword long.
         while (cbits <= 32) {
-            const uint8_t* p = buf + next;
-            if (next + 4 <= size && ((uintptr_t)p & 3) == 0) {
-                uint32_t w = __byte_perm(__ldg(reinterpret_cast<const uint32_t*>(p)), 0, 0x0123);
-                cache |= (uint64_t)w << (32 - cbits);
+            if (have) {
+                cache |= (uint64_t)__byte_perm(nw, 0, 0x0123) << (32 - cbits);
                 next += 4;
                 cbits += 32;
             } else {
-                uint64_t byte = next < size ? pr_ldg(p) : 0;
+                uint64_t byte = next < size ? pr_ldg(buf + next) : 0;
                 next++;
                 cache |= byte << (56 - cbits);
                 cbits += 8;
             }
+            prefetch();
         }
 #else
         while (cbits <= 56) {
@@ -927,28 +941,56 @@ PR_HD int alpha_from10(int v, int abits) { return abits == 8 ? (v >> 2) : (((v <
 
 // ---------------------------------------------------------------- decoding
 
-PR_HD bool decode_codeword(BitReader& br, uint32_t codebook, uint32_t* out)
+// With SIGN, the bit after the codeword (a coefficient's sign) is taken as
+// well, into *sign as 0 or -1: one refill for both, and the cache holds
+// more than the 32 bits the codeword uses.
+template <bool SIGN>
+PR_HD bool decode_codeword_t(BitReader& br, uint32_t codebook, uint32_t* out, int* sign)
 {
     uint32_t buf = br.show32();
     uint32_t switch_bits = codebook & 3;
     uint32_t rice_order = codebook >> 5;
     uint32_t exp_order = (codebook >> 2) & 7;
     uint32_t q = 31 - (uint32_t)pr_log2(buf);
+    uint32_t bits;
 
+#ifdef __CUDA_ARCH__
+    // Device: both forms are computed and one selected. The threads of a
+    // warp decode unrelated codewords, so a branch here made the warp run
+    // each form in turn, every codeword. The unary form is the Rice one
+    // with order 0.
+    const bool ext = q > switch_bits;
+    const uint32_t bits_e = exp_order - switch_bits + (q << 1);
+    const uint32_t bits_r = q + 1 + rice_order;
+    const uint32_t val_e = (buf >> ((32 - bits_e) & 31)) - (1u << exp_order) + ((switch_bits + 1) << rice_order);
+    const uint32_t val_r = (q << rice_order) + ((buf >> ((32 - bits_r) & 31)) & ((1u << rice_order) - 1));
+    if (ext && bits_e > 31) return false;
+    *out = ext ? val_e : val_r;
+    bits = ext ? bits_e : bits_r;
+#else
     if (q > switch_bits) {
-        uint32_t bits = exp_order - switch_bits + (q << 1);
+        bits = exp_order - switch_bits + (q << 1);
         if (bits > 31) return false;
         *out = (buf >> (32 - bits)) - (1u << exp_order) + ((switch_bits + 1) << rice_order);
-        br.skip((int)bits);
     } else if (rice_order) {
-        uint32_t bits = q + 1 + rice_order;
+        bits = q + 1 + rice_order;
         *out = (q << rice_order) + ((buf >> (32 - bits)) & ((1u << rice_order) - 1));
-        br.skip((int)bits);
     } else {
+        bits = q + 1;
         *out = q;
-        br.skip((int)q + 1);
     }
+#endif
+    if (SIGN) {
+        *sign = -(int)(uint32_t)((br.cache << bits) >> 63);
+        bits++;
+    }
+    br.skip((int)bits);
     return true;
+}
+
+PR_HD bool decode_codeword(BitReader& br, uint32_t codebook, uint32_t* out)
+{
+    return decode_codeword_t<false>(br, codebook, out, nullptr);
 }
 
 // Block stride is 64; out must be cleared.
@@ -986,11 +1028,11 @@ PR_HD bool decode_acs(BitReader& br, int16_t* out, int blocks_per_slice, const u
         pos += run + 1;
         if (pos >= max_coeffs) return false;
 
-        if (!decode_codeword(br, lev_to_cb((int)(level < 9u ? level : 9u)), &level)) return false;
+        int sign;
+        if (!decode_codeword_t<true>(br, lev_to_cb((int)(level < 9u ? level : 9u)), &level, &sign)) return false;
         level += 1;
 
         uint32_t i = pos >> log2_block_count;
-        int sign = -(int)br.get1();
         out[((pos & block_mask) << 6) + pr_ldg(scan + i)] = (int16_t)(int)((level ^ (uint32_t)sign) - (uint32_t)sign);
     }
     return true;

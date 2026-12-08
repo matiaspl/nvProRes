@@ -851,6 +851,10 @@ public:
     int init()
     {
         CK(cudaSetDevice(device_));
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device_) != cudaSuccess) l2 = 0;
+        cudaGetLastError();
+        l2_bytes_ = l2 > 0 ? (size_t)l2 : 0;
         slots_.resize(kMaxQueueDepth);
         return slot(0) ? NVPRORES_OK : last_slot_error_;
     }
@@ -861,7 +865,7 @@ public:
         CK(cudaSetDevice(device_));
         Slot* S = slot(0);   // the API layer calls this only with nothing queued
         if (!S) return last_slot_error_;
-        TRY(prepare(*S, pkt, size, lay, prec, out, out_device));
+        TRY(prepare(*S, pkt, size, lay, prec, out, out_device, 1));
         return complete(*S);
     }
 
@@ -875,7 +879,7 @@ public:
         const int i = next_ % depth;
         Slot* S = slot(i);
         if (!S) return last_slot_error_;
-        TRY(prepare(*S, pkt, size, lay, prec, out, out_device));
+        TRY(prepare(*S, pkt, size, lay, prec, out, out_device, depth));
         queue_.push_back(i);
         next_ = (i + 1) % depth;
         return NVPRORES_OK;
@@ -942,7 +946,7 @@ private:
     // Queues the whole frame on the slot's stream, up to its completion
     // event. The slot's previous frame has completed.
     int prepare(Slot& S, const uint8_t* pkt, size_t size, const DecLayout& lay, int prec,
-                const ImageDesc& out, bool out_device)
+                const ImageDesc& out, bool out_device, int depth)
     {
         cudaStream_t s = S.stream.get();
         const int w = lay.width, h = lay.height;
@@ -973,8 +977,11 @@ private:
         bool ok = S.packet.ensure(size) && S.slices.ensure(ns * sizeof(DecSlice)) &&
                   S.slices_host.ensure(ns * sizeof(DecSlice)) && S.qscale.ensure(ns * sizeof(int)) &&
                   S.status.ensure(ns * 3);
+        size_t slice_bytes = 0;
+        for (int p = 0; p < 3; p++) slice_bytes += (((size_t)1 << coeff_shift[p]) * 64) * sizeof(int16_t);
+        const size_t chunk = ns ? chunk_slices(ns, slice_bytes, depth) : 0;
         for (int p = 0; ok && p < 3; p++)
-            ok = S.coeff[p].ensure(ns * MAX_SLICE_BLOCKS * 64 * sizeof(int16_t));
+            ok = S.coeff[p].ensure(chunk * MAX_SLICE_BLOCKS * 64 * sizeof(int16_t));
         if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
         if (!out_device && !S.staging.ensure(out.format, out.width, out.height))
             return NVPRORES_ERR_OUT_OF_MEMORY;
@@ -993,6 +1000,8 @@ private:
         P.packet = S.packet.as<uint8_t>();
         P.slices = S.slices.as<DecSlice>();
         P.num_slices = (int)ns;
+        P.first_slice = 0;
+        P.slice_count = (int)ns;
         P.tables = S.tables.as<uint8_t>();
         P.width = w;
         P.height = h;
@@ -1018,23 +1027,27 @@ private:
         // device output pointer changes from call to call, so it is packed
         // outside.
         Key key;
-        key.add(P).add(out_device).add(S.slices_host.as<void>()).add(S.tables_host.as<void>());
+        key.add(P).add(chunk).add(out_device).add(S.slices_host.as<void>()).add(S.tables_host.as<void>());
         if (!out_device) key.add(S.staging.desc());
         TRY(S.graph.run(s, key, [&] {
             CK(cudaMemsetAsync(P.errors, 0, sizeof(int), s));
-            // The entropy decoder only writes non-zero coefficients.
-            for (int p = 0; p < 3; p++)
-                CK(cudaMemsetAsync(P.coeff[p], 0, (ns << coeff_shift[p]) * 64 * sizeof(int16_t), s));
             if (ns)
                 CK(cudaMemcpyAsync(S.slices.as<void>(), S.slices_host.as<void>(),
                                    ns * sizeof(DecSlice), cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(S.tables.as<void>(), S.tables_host.as<void>(), gpu::TAB_BYTES,
                                cudaMemcpyHostToDevice, s));
-            if (ns) {
-                gpu::launch_decode_entropy(P, s);
-                gpu::launch_decode_idct(P, s);
-                if (alpha) gpu::launch_decode_alpha(P, s);
+            for (size_t first = 0; first < ns; first += chunk) {
+                gpu::DecParams C = P;
+                C.first_slice = (int)first;
+                C.slice_count = (int)std::min(chunk, ns - first);
+                // The entropy decoder only writes non-zero coefficients.
+                for (int p = 0; p < 3; p++)
+                    CK(cudaMemsetAsync(C.coeff[p], 0,
+                                       ((size_t)C.slice_count << coeff_shift[p]) * 64 * sizeof(int16_t), s));
+                gpu::launch_decode_entropy(C, s);
+                gpu::launch_decode_idct(C, s);
             }
+            if (ns && alpha) gpu::launch_decode_alpha(P, s);
             if (!out_device) gpu::launch_pack(P.planes, prec, alpha, S.staging.desc(), s);
             return NVPRORES_OK;
         }));
@@ -1063,7 +1076,34 @@ private:
         return *S.errors_host.as<int>() ? NVPRORES_ERR_SLICE_ERRORS : NVPRORES_OK;
     }
 
+    // Slices per chunk of the entropy decoder and IDCT. Coefficients are
+    // zeroed, scattered into by 2-byte stores, and read once; with several
+    // frames in flight their whole-frame buffers (33 MB at 2160p, 4:2:2)
+    // do not fit the L2 cache together, and the stores then go to DRAM as
+    // partial sectors: an entropy decode that took 0.8 ms alone took 6 ms.
+    // A frame is split into the fewest equal chunks whose buffers, one per
+    // frame in flight, fit the cache (a little over, as the frames are
+    // not all in this phase at once), and one buffer of the chunk's size
+    // serves all its chunks. More chunks cost a serial entropy decode
+    // each: 2160p took 3% more time in four than in two.
+    // NVPRORES_CUDA_DECODE_CHUNK_SLICES sets the chunk size (0: whole frame).
+    size_t chunk_slices(size_t ns, size_t bytes_per_slice, int depth) const
+    {
+        if (const char* e = std::getenv("NVPRORES_CUDA_DECODE_CHUNK_SLICES")) {
+            const long long n = std::atoll(e);
+            return n > 0 ? std::min<size_t>((size_t)n, ns) : ns;
+        }
+        if (!l2_bytes_) return ns;
+        const size_t budget = l2_bytes_ / 10 * 11 / (size_t)std::max(depth, 1);
+        const size_t chunks = (ns * bytes_per_slice + budget - 1) / budget;
+        if (chunks <= 1) return ns;
+        size_t n = (ns + chunks - 1) / chunks;
+        n = std::max<size_t>((n + 127) & ~(size_t)127, 256);   // whole thread blocks
+        return std::min(n, ns);
+    }
+
     int device_;
+    size_t l2_bytes_ = 0;
     std::vector<std::unique_ptr<Slot>> slots_;
     int last_slot_error_ = NVPRORES_OK;
     std::deque<int> queue_;   // queued slots, oldest first
