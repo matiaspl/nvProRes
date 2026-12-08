@@ -167,7 +167,12 @@ void test_params()
         nvprores_encoder_destroy(enc);
         void* ptr = (void*)1;
         CHECK(nvprores_device_alloc(0, 16, &ptr) == NVPRORES_ERR_NO_DEVICE && !ptr, "device alloc w/o device");
+        CHECK(nvprores_host_register(0, out, sizeof(out)) == NVPRORES_ERR_NO_DEVICE, "register w/o device");
+        CHECK(nvprores_host_unregister(out) == NVPRORES_ERR_NO_DEVICE, "unregister w/o device");
     }
+    CHECK(nvprores_host_register(0, nullptr, 16) == NVPRORES_ERR_INVALID_PARAMETER, "register null");
+    CHECK(nvprores_host_register(0, out, 0) == NVPRORES_ERR_INVALID_PARAMETER, "register 0 bytes");
+    CHECK(nvprores_host_unregister(nullptr) == NVPRORES_ERR_INVALID_PARAMETER, "unregister null");
     std::printf("params ok\n");
 }
 
