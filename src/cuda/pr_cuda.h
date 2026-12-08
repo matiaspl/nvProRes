@@ -33,6 +33,9 @@ enum { TAB_SCAN = 0, TAB_LUMA = 64, TAB_CHROMA = 128, TAB_BYTES = 192 };
 #define OVERQUANT_PASS 16
 #endif
 enum { QEST_SLOTS = 128 };
+// Work list of an overquant pass: the coarse items (every OQ_COARSE-th
+// slot) first, at most OQ_COARSE_MAX per slice, then the rest.
+enum { OQ_COARSE = 8, OQ_COARSE_MAX = QEST_SLOTS / OQ_COARSE };
 // Entries per (slice, plane) of EncParams::nzc: q = 0 .. NZ_ALWAYS.
 enum { NZC_Q = NZ_ALWAYS + 1 };
 static_assert(TRELLIS_WIDTH - 1 <= QEST_SLOTS && OVERQUANT_PASS <= QEST_SLOTS, "QEST_SLOTS");
@@ -45,12 +48,17 @@ struct EncParams {
     int16_t* coeff[3];
     SliceEst* est;
     int* qest;               // QEST_SLOTS x 2 ints per (slice, plane)
-    int* work;               // overquant work list: si * QEST_SLOTS + j per item
-    int* work_count;         // items in the list, per pass (2)
-    int work_blocks;         // blocks per plane for grid-stride kernels
+    int* work;               // overquant work list: si * QEST_SLOTS + j per item;
+                             // coarse items first, the rest from ns * OQ_COARSE_MAX
+    int* work_count;         // per pass L: [4L] coarse items, [4L + 1] the rest,
+                             // [4L + 2] the next k_est_work task
+    int work_blocks;         // k_est_work blocks per plane: as many as the device
+                             // runs at once
     long long serial_threads;  // estimates (x 3 planes) from which a thread
                                // per estimate beats a warp per estimate
     int* qall;               // per slice: no quantiser of the current pass can fit
+    unsigned* oq_acc;        // per (slice, slot): planes estimated and their bits
+    int* oq_fit;             // per slice: lowest slot of the pass known to fit
     uint16_t* nzc;           // per (slice, plane): NZC_Q counts, [q] = AC coefficients
                              // still nonzero at q (k_oq_hist)
     int* alpha_est;
@@ -99,6 +107,7 @@ void launch_unpack(const ImageDesc& img, const Planes16& pl, int height, cudaStr
 void launch_fdct(const EncParams& p, cudaStream_t stream);   // all three planes
 void launch_force_sizes(const EncParams& p, cudaStream_t stream);
 void launch_estimate(const EncParams& p, cudaStream_t stream);
+int est_work_blocks_per_sm();   // k_est_work blocks resident per SM (1 if unknown)
 void launch_trellis(const EncParams& p, cudaStream_t stream);
 // Slice and row sizes (once per frame), then offsets and headers (again if
 // the destination changes). result[] must be cleared before slice sizes.

@@ -119,6 +119,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   alpha estimated and coded by a warp per slice; GPU time per 2160p
   4444 + alpha frame 2.93 → 2.11 ms (`testsrc2`), 7.58 → 5.92 ms (noise
   in every plane); library 2160p 4444 one at a time 134 → 171 fps
+- [2026-12-07, RTX 4000 Ada, overquant skipping](docs/benchmarks/2026-12-07-rtx4000ada-oq-skip.md):
+  overquant estimates above a slice's first fit skipped; GPU time per
+  1080p HQ clean frame 0.894 → 0.722 ms; library 1080p HQ 3 in flight
+  952-970 → 1017-1033 fps (page-locked), 2160p synthetic 2-3% slower
 
 Latest results: the [decoder run](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md)
 from `676a225`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -520,10 +524,21 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   and the warp wins; with enough to fill it (2160p's profile range, long
   lists) the thread does. The switch is at half the GPU's resident
   threads, measured on an RTX 4000 Ada; `NVPRORES_CUDA_SERIAL_THREADS`
-  overrides it (threads of per-thread estimates, all planes).
+  overrides it (threads of per-thread estimates, all planes). Overquant
+  work lists switch at twice that: their warps skip what cannot matter.
+- **Skipping overquant estimates.** prores_ks takes the first quantiser
+  above the profile's range whose estimate fits the slice, so any estimate
+  above a slice's first fit is wasted. The work list puts every 8th
+  quantiser first, then the rest in rising order. Warps take tasks from a
+  counter in that order. The last of an item's three planes to finish
+  checks the fit, and a task above a known fit is skipped. Which estimates
+  are skipped depends on timing, but only estimates that cannot matter are
+  skipped, so the packets do not change.
 - **Known performance limits**, from the hardware profile:
-  - the overquant estimates (`k_est_work`) are about half of a 1080p HQ
-    frame's GPU time (0.25-0.47 ms of 0.9-1.1 ms);
+  - the overquant and profile-range estimates (`k_est_work`,
+    `k_est_planes`) are still most of a frame's GPU time (1080p HQ:
+    0.46-0.70 ms of 0.72-1.11 ms); where nothing can be skipped (noisy
+    content goes to q = 127 and 128) each costs a full plane walk;
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane (0.6 ms of a clean 1080p
     frame, against 0.06 ms for the IDCT); frames in flight hide it, but
