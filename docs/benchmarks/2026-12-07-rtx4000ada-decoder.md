@@ -98,9 +98,13 @@ flight:
   PCIe transfer of the decoded frames (33-66 MB each) is the limit. Pageable
   output gains more, presumably because the driver's copy of one frame
   overlaps the GPU work of the others.
-- Noisy 2160p 4444 + alpha stays at ~41 fps with huge pages. The GPU decodes
-  it at 155 fps in the library, so the limit is likely FFmpeg's handling
-  of its 66 MB frames (~2.7 GB/s), not the decoder.
+- Noisy 2160p 4444 + alpha stays at ~41 fps with huge pages (about 21 after
+  the correction above). The GPU decodes the library's 4444 frame at 155 fps,
+  so the limit was taken to be FFmpeg's handling of its 66 MB frames.
+  **That conclusion does not hold:** the noisy frames are 268 Mbit of
+  packet against the library's 120 Mbit, and an
+  [nsys pass](2026-12-08-rtx4000ada-gpu-time.md) shows 30 ms of kernel time
+  per frame, 64% of the wall time.
 - Each frame in flight costs a full set of decoder buffers on the GPU.
 - Single runs.
 
