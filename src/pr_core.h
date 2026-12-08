@@ -772,6 +772,17 @@ PR_HD int count_nonzero_ac(const C& c, int blocks_per_slice, const uint8_t* scan
     return nonzero;
 }
 
+// The highest quantiser at which coefficient v, at a position whose matrix
+// entry is m, is a nonzero level: |v| >= m * q exactly when q <= |v| / m
+// (m * q stays below 2^15 for q <= 128, so qm_at does not wrap). Capped at
+// NZ_ALWAYS, which also stands for m = 0 (a zero divisor counts as
+// nonzero in count_nonzero_ac). count_nonzero_ac(.., q) is the number of AC
+// coefficients with nonzero_upto >= q, so one pass over a plane gives the
+// count for every quantiser (the GPU's overquant bounds).
+enum { NZ_ALWAYS = 129 };
+
+PR_HD int nonzero_upto(int v, int m) { return m ? pr_min(pr_abs(v) / m, (int)NZ_ALWAYS) : NZ_ALWAYS; }
+
 template <class C>
 PR_HD int bound_plane_upto(const C& c, int blocks_per_slice, const uint8_t* scan,
                            const uint8_t* mat, int q)

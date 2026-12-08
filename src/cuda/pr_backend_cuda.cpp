@@ -639,7 +639,7 @@ private:
         cudaEvent_t input = nullptr;  // the input stream's work, waited on
         GraphCache core;
         gpu::EncParams params;
-        DevBuf est, qest, work, work_count, qall, alpha_est, nodes, slot, quant, size, row_size,
+        DevBuf est, qest, work, work_count, qall, nzc, alpha_est, nodes, slot, quant, size, row_size,
             row_start, result, packet;
         DevBuf coeff[3], planes[4];
         PinnedBuf res_host;
@@ -682,6 +682,7 @@ private:
                   S.work.ensure(ns * gpu::QEST_SLOTS * sizeof(int)) &&
                   S.work_count.ensure(2 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
                   S.alpha_est.ensure(ns * sizeof(int)) &&
+                  S.nzc.ensure(ns * 3 * gpu::NZC_Q * sizeof(uint16_t)) &&
                   S.nodes.ensure((size_t)g.ppf * g.mb_height * (g.slices_width + 1) *
                                  TRELLIS_WIDTH * sizeof(TrellisNode)) &&
                   S.slot.ensure(ns * sizeof(int)) && S.quant.ensure(ns * sizeof(int)) &&
@@ -716,6 +717,7 @@ private:
         P.work = S.work.as<int>();
         P.work_count = S.work_count.as<int>();
         P.qall = S.qall.as<int>();
+        P.nzc = S.nzc.as<uint16_t>();
         // 12 blocks of 4 warps per SM and plane: 48 warps, full occupancy
         // on sm_89 (warp per work item).
         P.work_blocks = 12 * (sms_ > 0 ? sms_ : 1);

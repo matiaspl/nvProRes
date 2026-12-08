@@ -31,8 +31,9 @@ for every test:
      estimate the profile's
      quantisers .................... k_est_planes   warp or thread /
                                                     (slice, plane, q)
-     overquant search: bounds,
-     work list, estimates .......... k_oq_bound,    thread / (slice, q),
+     overquant search: nonzero
+     levels per q .................. k_oq_hist      warp / (slice, plane)
+     bounds, work list, estimates .. k_oq_bound,    thread / (slice, q),
                                      k_est_work     warp or thread /
                                                     (item, plane)
      per-row trellis ............... k_trellis_step thread / (MB row, q),
@@ -111,6 +112,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   entropy coding and rate estimation by a warp per slice plane; GPU time
   per 1080p HQ frame 3.04-3.57 → 1.30-1.41 ms, library 1080p HQ encode
   700-719 → 906-943 fps (3 in flight), 271-309 → 542-649 fps one at a time
+- [2026-12-07, RTX 4000 Ada, overquant histogram](docs/benchmarks/2026-12-07-rtx4000ada-oq-histogram.md):
+  overquant bounds from a per-plane histogram of nonzero levels; GPU time
+  per 1080p HQ frame 1.30-1.41 → 0.89-1.08 ms, library one at a time
+  542-649 → 600-730 fps
 
 Latest results: the [decoder run](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md)
 from `676a225`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -510,9 +515,8 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   threads, measured on an RTX 4000 Ada; `NVPRORES_CUDA_SERIAL_THREADS`
   overrides it (threads of per-thread estimates, all planes).
 - **Known performance limits**, from the hardware profile:
-  - the overquant lower bounds (`k_oq_bound`, `k_oq_bound_all`) are still
-    a serial walk per (slice, quantiser), about 0.35-0.45 ms of a 1080p
-    frame now that coding and estimation take less;
+  - the overquant estimates (`k_est_work`) are about half of a 1080p HQ
+    frame's GPU time (0.25-0.47 ms of 0.9-1.1 ms);
   - alpha is estimated and coded by one thread per slice (about 1 ms of a
     2160p 4444 + alpha frame);
   - row offsets are a single-thread prefix sum over macroblock rows;
