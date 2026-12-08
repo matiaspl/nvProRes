@@ -104,7 +104,10 @@ flight:
   **That conclusion does not hold:** the noisy frames are 268 Mbit of
   packet against the library's 120 Mbit, and an
   [nsys pass](2026-12-08-rtx4000ada-gpu-time.md) shows 30 ms of kernel time
-  per frame, 64% of the wall time.
+  per frame, 64% of the wall time. (Later: with the
+  [coefficients in L2-sized chunks](2026-12-08-rtx4000ada-decoder-latency.md)
+  that kernel time is 7.6 ms, 17% of the wall time, and FFmpeg's own cost
+  for the frame is the limit.)
 - Each frame in flight costs a full set of decoder buffers on the GPU.
 - Single runs.
 

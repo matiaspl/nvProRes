@@ -165,7 +165,11 @@ check gpu_verify "$build/prores_gpu_tests" verify
 check gpu_verify_nographs env NVPRORES_CUDA_GRAPHS=0 "$build/prores_gpu_tests" verify --quick
 # a tiny starting packet buffer: every encoder regrows and recodes
 check gpu_verify_regrow env NVPRORES_CUDA_PACKET_BYTES=4096 "$build/prores_gpu_tests" verify --quick
+# the decoder in chunks of 3 slices (a frame is chunked on its own only when
+# several of its coefficient buffers do not fit the L2 cache)
+check gpu_verify_chunks env NVPRORES_CUDA_DECODE_CHUNK_SLICES=3 "$build/prores_gpu_tests" verify --quick
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
+check parity_cuda_chunks env NVPRORES_CUDA_DECODE_CHUNK_SLICES=2 FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
 fi
 

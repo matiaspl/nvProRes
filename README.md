@@ -135,6 +135,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   next to the wall time; through FFmpeg the encoder is host-bound in every
   case (kernels 5-65% of wall time) and the decoder GPU-bound at 1080p
   (93-123%)
+- [2026-12-08, RTX 4000 Ada, decoder latency](docs/benchmarks/2026-12-08-rtx4000ada-decoder-latency.md):
+  entropy decode of a noisy 1080p HQ frame 714 → 410 µs, and 2160p frames
+  decoded in chunks that fit the L2 cache; FFmpeg decode 1080p noisy
+  731 → 907 fps, noisy 2160p HQ 100 → 195 fps, no case GPU-bound any more
 
 Latest results: the [long runs](docs/benchmarks/2026-12-07-rtx4000ada-long-runs.md)
 from `47cb5fa`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -559,15 +563,32 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   checks the fit, and a task above a known fit is skipped. Which estimates
   are skipped depends on timing, but only estimates that cannot matter are
   skipped, so the packets do not change.
+- **Decoder entropy latency.** One thread decodes a slice plane, so the
+  kernel takes as long as the slowest slice's serial chain of codewords:
+  the next input word is loaded as soon as the last is taken, both forms
+  of a codeword (exp-Golomb, Rice) are computed and one selected instead
+  of a branch the lanes of a warp take differently, and a coefficient's
+  sign is taken with its level. Noisy 1080p HQ 714 → 410 µs per frame
+  ([benchmark](docs/benchmarks/2026-12-08-rtx4000ada-decoder-latency.md)).
+  Decoding the slices longest first was measured and does not help.
+- **Decoder coefficients in chunks.** The coefficient buffer is zeroed,
+  scattered into and read once per frame, 33 MB at 2160p; with 3 frames in
+  flight those do not fit the L2 cache, and the entropy decode that took
+  0.8 ms alone took 6 ms. A frame is decoded in the fewest equal chunks of slices whose
+  buffers, one per frame in flight, fit the cache, one buffer serving all
+  chunks of a slot: noisy 2160p HQ 165 → 247 fps. Frames that fit are
+  not split. `NVPRORES_CUDA_DECODE_CHUNK_SLICES` sets the size by hand.
 - **Known performance limits**, from the hardware profile:
   - the overquant and profile-range estimates (`k_est_work`,
     `k_est_planes`) are still most of a frame's GPU time (1080p HQ:
     0.46-0.70 ms of 0.72-1.11 ms); where nothing can be skipped (noisy
     content goes to q = 127 and 128) each costs a full plane walk;
   - row offsets are a single-thread prefix sum over macroblock rows;
-  - entropy decode is one thread per slice plane (0.6 ms of a clean 1080p
-    frame, against 0.06 ms for the IDCT); frames in flight hide it, but
-    one frame at a time is latency-bound;
+  - entropy decode is one thread per slice plane (0.41 ms of a noisy 1080p
+    frame, 0.47 ms of a clean one, against 0.08 ms for the IDCT): the kernel
+    takes as long as its slowest slice's chain of codewords, about 70
+    instructions each with 21 of 32 lanes active. Frames in flight hide it,
+    but one frame at a time is latency-bound;
   - synchronous calls (`nvprores_encode`, `nvprores_decode`) wait for
     their frame, so consecutive frames overlap only through
     submit/retrieve.

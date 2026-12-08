@@ -841,17 +841,19 @@ __device__ __forceinline__ int dec_bpm(const DecParams& P, int p)
     return (p == 0 || P.chroma_444) ? 4 : 2;
 }
 
-__device__ __forceinline__ int16_t* dec_coeff(const DecParams& P, int p, int si)
+// li: the slice's index within the chunk.
+__device__ __forceinline__ int16_t* dec_coeff(const DecParams& P, int p, int li)
 {
-    return P.coeff[p] + ((size_t)si << P.coeff_shift[p]) * 64;
+    return P.coeff[p] + ((size_t)li << P.coeff_shift[p]) * 64;
 }
 
 // grid.y = plane. Coefficients arrive zeroed (cudaMemsetAsync on the host).
 __global__ void k_dec_entropy(DecParams P)
 {
-    const int si = (int)thread_index();
+    const int li = (int)thread_index();
     const int p = (int)blockIdx.y;
-    if (si >= P.num_slices) return;
+    if (li >= P.slice_count) return;
+    const int si = P.first_slice + li;
     const DecSlice s = P.slices[si];
     const uint8_t* buf = P.packet + s.offset;
     DecSliceHeader sh;
@@ -865,7 +867,7 @@ __global__ void k_dec_entropy(DecParams P)
     const uint8_t* data = buf + sh.hdr_size;
     for (int k = 0; k < p; k++) data += sh.size[k];
     const int nb = s.mbs * dec_bpm(P, p);
-    bool ok = decode_slice_plane(data, sh.size[p], dec_coeff(P, p, si), nb, P.tables + TAB_SCAN,
+    bool ok = decode_slice_plane(data, sh.size[p], dec_coeff(P, p, li), nb, P.tables + TAB_SCAN,
                                  p > 0);
     *st = ok ? 1 : 0;
     if (!ok) atomicOr(P.errors, 1);
@@ -886,13 +888,14 @@ __global__ void k_dec_idct(DecParams P)
     const unsigned i = thread_index();
     const int p = (int)blockIdx.y;
     const int shift = P.coeff_shift[p];
-    const int si = (int)(i >> shift), b = (int)(i & ((1u << shift) - 1));
-    if (si >= P.num_slices) return;
+    const int li = (int)(i >> shift), b = (int)(i & ((1u << shift) - 1));
+    if (li >= P.slice_count) return;
+    const int si = P.first_slice + li;
     const DecSlice s = P.slices[si];
     const int bpm = dec_bpm(P, p);
     if (b >= s.mbs * bpm || !planes_ok(P, si, p)) return;
     const bool chroma = p > 0;
-    const int16_t* src = dec_coeff(P, p, si) + (size_t)b * 64;
+    const int16_t* src = dec_coeff(P, p, li) + (size_t)b * 64;
     int16_t blk[64];
     for (int r = 0; r < 8; r++) unpack8(load16(src + 8 * r), blk + 8 * r);
     idct_put_block(blk, P.tables + (chroma ? TAB_CHROMA : TAB_LUMA), P.qscale[si], P.precision);
@@ -1059,14 +1062,14 @@ void launch_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_
 
 void launch_decode_entropy(const DecParams& p, cudaStream_t stream)
 {
-    PR_LAUNCH(k_dec_entropy, pr_grid(p.num_slices, 3), stream, p);
+    PR_LAUNCH(k_dec_entropy, pr_grid(p.slice_count, 3), stream, p);
 }
 
 void launch_decode_idct(const DecParams& p, cudaStream_t stream)
 {
     int shift = 0;
     for (int k = 0; k < 3; k++) shift = shift > p.coeff_shift[k] ? shift : p.coeff_shift[k];
-    PR_LAUNCH(k_dec_idct, pr_grid((long long)p.num_slices << shift, 3), stream, p);
+    PR_LAUNCH(k_dec_idct, pr_grid((long long)p.slice_count << shift, 3), stream, p);
 }
 
 void launch_decode_alpha(const DecParams& p, cudaStream_t stream)

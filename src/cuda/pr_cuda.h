@@ -88,7 +88,12 @@ struct DecParams {
     int alpha_info;
     int precision;
     Planes16 planes;
-    int16_t* coeff[3];       // per slice (64 << coeff_shift[p]) coefficients, zeroed
+    // The entropy decoder and the IDCT work on slices [first_slice,
+    // first_slice + slice_count), a chunk of the frame at a time, so that
+    // the coefficients of a chunk, written and read within a short time,
+    // stay in the GPU's L2 cache and one buffer serves every chunk.
+    int first_slice, slice_count;
+    int16_t* coeff[3];       // per chunk slice (64 << coeff_shift[p]) coefficients, zeroed
     int coeff_shift[3];      // log2(blocks per slice slot) of each plane
     int* qscale;             // per slice
     uint8_t* status;         // per slice: bit p set when plane p decoded, bit 3 header ok

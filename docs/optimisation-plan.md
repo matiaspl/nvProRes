@@ -250,6 +250,32 @@ Benchmarking and tooling:
     registration of pooled buffers is unsafe: FFmpeg can free them
     unseen, and CUDA then copies stale pages from a reused address.
 
+33. [x] **Decoder entropy latency.** The entropy kernel takes as long as
+    its slowest slice's chain of codewords (one warp per scheduler, 14 of
+    32 lanes active, about 90 instructions per coded coefficient), so it
+    was shortened per codeword: the next input word is loaded as soon as
+    the last is taken, both forms of a codeword are computed and one
+    selected instead of a branch, and a coefficient's sign is taken with
+    its level. Noisy 1080p HQ 714 → 410 µs a frame, clean 721 → 473.
+    Decoding the slices longest first (review experiment 4) was measured
+    and does not help: with every warp resident the longest slice sets the
+    time wherever it sits, and packing long slices into full warps made
+    clean 1080p 51% slower
+    ([benchmark](benchmarks/2026-12-08-rtx4000ada-decoder-latency.md)).
+34. [x] **Decoder coefficients in L2-sized chunks.** At 2160p the whole-frame
+    coefficient buffers (33 MB each) of 3 frames in flight did not fit the
+    L2 cache, the entropy decoder's 2-byte stores went to DRAM, and its
+    0.83 ms took 6.4 ms; one frame in flight decoded faster than three.
+    The frame is now decoded in the fewest equal chunks of slices whose
+    buffers fit the cache, one buffer per slot serving every chunk (the
+    slot's coefficient memory halves). FFmpeg decode of noisy 2160p HQ 165 →
+    248 fps, noisy 4444 + alpha 28 → 35 fps; 1080p and the clean cases are
+    unchanged or slightly faster. This also covers the "right-size the
+    coefficient allocation" part of review experiment 3; copying the
+    decoded planes out directly, without the pack kernel, is still open.
+    Open: chunks run their entropy decoders one after the other, and
+    overlapping them (two buffers) might recover the 1-2% clean 2160p lost.
+
 ## Suggested order
 
 1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
@@ -268,3 +294,7 @@ Benchmarking and tooling:
 3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
    (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.
+5. Done: decoder entropy latency and coefficient chunks (items 33 and 34,
+   2026-12-08). Through FFmpeg, decode is no longer GPU-bound in any case;
+   noisy 4444 + alpha is held back by FFmpeg's cost for 66 MB frames (item
+   30) and the rest by the pageable copy.
