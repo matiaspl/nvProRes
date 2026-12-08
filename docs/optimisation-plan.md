@@ -191,8 +191,15 @@ Benchmarking and tooling:
 23. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
     4444 noisy case failed on a full `/dev/shm`, again on 2026-12-07 with
     leftover files there) and clean up between cases.
-24. [ ] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
+24. [~] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
     so host-bound and GPU-bound cases are told apart in every report.
+    Done for the FFmpeg cases of `gpu_bench.sh` (kernels, copies, and the
+    kernels' share of the wall time, encode and decode). Through FFmpeg the
+    encoder is host-bound everywhere (kernels 5-65% of wall time); the
+    decoder is GPU-bound at 1080p and on noisy 2160p HQ (93-140%), and
+    noisy 4444 decode is not simply FFmpeg-bound
+    ([benchmark](benchmarks/2026-12-08-rtx4000ada-gpu-time.md)). Still open:
+    the library bench, which runs many modes in one process.
 25. [ ] Repeat the library bench and report the spread.
 26. [~] Toolchain: nvcc 13.1 cannot build on Fedora 44 (gcc 16; gcc 15
     clashes with glibc 2.43 `rsqrt`). The clang path works and the README

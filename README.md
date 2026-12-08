@@ -130,6 +130,11 @@ Point-in-time measurements, each tied to a commit and a machine:
   correctly; host frames through FFmpeg reach 72-86% of FFmpeg alone at
   1080p (518-696 fps), decode of clean 1080p HQ 1105 fps (`prores` SIMD:
   505); page-locking FFmpeg's frame buffers is unsafe
+- [2026-12-08, RTX 4000 Ada, GPU time](docs/benchmarks/2026-12-08-rtx4000ada-gpu-time.md):
+  `gpu_bench.sh` reports kernel and copy time per frame from an `nsys` pass
+  next to the wall time; through FFmpeg the encoder is host-bound in every
+  case (kernels 5-65% of wall time) and the decoder GPU-bound at 1080p
+  (93-123%)
 
 Latest results: the [long runs](docs/benchmarks/2026-12-07-rtx4000ada-long-runs.md)
 from `47cb5fa`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
