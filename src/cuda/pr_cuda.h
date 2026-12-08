@@ -3,12 +3,14 @@
  * Interface between the CUDA host backend (pr_backend_cuda.cpp, compiled by
  * the host compiler) and the kernels (pr_kernels.cu).
  *
- * Every kernel is written thread-independent: no shared memory, no barriers,
- * no warp intrinsics. Work is cut so each thread owns one output (a sample
- * unit, an 8x8 block, a slice/plane/quantiser estimate, a slice plane, a
- * trellis node). Global atomics only collect error flags and append to the
- * overquant work list, whose order does not affect any result. That keeps
- * every thread's arithmetic identical to the CPU reference.
+ * Work is cut so each thread owns one output (a sample unit, an 8x8 block,
+ * a slice/plane/quantiser estimate, a trellis node), except where a warp
+ * owns one: rate estimates (when there are too few to fill the GPU) and
+ * the entropy coding of a slice plane (pr_warp.cuh). Those use warp
+ * shuffles, ballots and per-warp shared memory; no kernel synchronises
+ * across warps. Global atomics only collect error flags and append to the
+ * overquant work list, whose order does not affect any result. The
+ * per-coefficient arithmetic is the CPU reference's.
  */
 #pragma once
 
@@ -44,6 +46,8 @@ struct EncParams {
     int* work;               // overquant work list: si * QEST_SLOTS + j per item
     int* work_count;         // items in the list, per pass (2)
     int work_blocks;         // blocks per plane for grid-stride kernels
+    long long serial_threads;  // estimates (x 3 planes) from which a thread
+                               // per estimate beats a warp per estimate
     int* qall;               // per slice: no quantiser of the current pass can fit
     int* alpha_est;
     TrellisNode* nodes;

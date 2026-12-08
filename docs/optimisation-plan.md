@@ -66,11 +66,19 @@ now matter more for end-to-end speed.
 7. [x] **Coefficients in coding order.** `ScanMajor` on the GPU (PR #4);
    the coder reads 8 blocks per 16-byte load. The CPU keeps block order.
    Item 8 may want a layout with one lane per coefficient; revisit with it.
-8. [ ] **Warp-cooperative entropy coding and estimation**, one warp per
-   slice plane (ballot/popc for runs, shuffle for the previous nonzero,
-   warp scan for bit offsets). Now the top kernel item: it targets both
-   `k_encode` (~1.5 ms) and the plane estimate (~0.35 ms per pass).
-   Verified on the GPU only (see below).
+8. [x] **Warp-cooperative entropy coding and estimation**
+   ([measured](benchmarks/2026-12-07-rtx4000ada-warp-coding.md)). One warp
+   per slice plane: 32 lanes take 32 consecutive coefficients in coding
+   order, the context (pending run, previous run and level, DC codebook)
+   comes from a ballot and shuffles (`src/cuda/pr_warp.cuh`). `k_encode`
+   1.37-1.80 → 0.08-0.47 ms per frame. Estimates take the warp form only
+   when there are too few to fill the GPU: per estimate, a warp issues
+   about twice a thread's instructions, so at 2160p's profile range (73k
+   estimates) the thread form stayed faster; the switch is at half the
+   GPU's resident threads. GPU time per frame 1080p HQ 3.04 → 1.30 ms
+   (clean), 3.57 → 1.41 (noisy); 2160p HQ 4.26 → 2.65, 4.81 → 3.37.
+   Writing it exposed a race in buffer clearing (cudaMemset on the legacy
+   stream against non-blocking slot streams), fixed with it.
 9. [~] **Parallel overquant search.** Done without warps (PR #4): one thread
    per (slice, plane, quantiser) in two passes, a division-free lower bound
    that rules quantisers out, and a dense work list. Gives the same result
@@ -90,8 +98,9 @@ now matter more for end-to-end speed.
     clean 1080p frame 0.98 → 0.62 ms, FFmpeg decode 455 → 552 fps (`782ab81`).
     Staging the slice in shared memory was not needed: the loads are now
     few and aligned.
-13. [ ] **Encoder output in 32-bit words** in shared memory, copied out
-    coalesced. Goes with item 8.
+13. [x] **Encoder output in 32-bit words** in shared memory: a per-warp
+    ring, flushed a word at a time with byte stores (a plane starts at any
+    byte, and its neighbours belong to other warps). Done with item 8.
 14. [ ] **Keep coefficients in L2** (`cudaAccessPolicyWindow`). The RTX 4000
     Ada has a large L2; measure L2 hit rate in Nsight Compute before doing it.
     The two-pass overquant search re-reads coefficients less than the plan
@@ -232,9 +241,11 @@ Benchmarking and tooling:
 
 1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
    upload rate (2026-12-06).
-2. Item 8 (with 13) on the encoder, verified on the GPU. Through FFmpeg the
-   encoder is host-bound at 2160p, so this pays off in the library API and
-   with CUDA frames first.
+2. Done: item 8 (with 13) on the encoder (2026-12-07). Next by the new
+   profile: the overquant bounds (`k_oq_bound*`, now ~0.35-0.45 ms of a
+   1080p frame: a histogram of each coefficient's last nonzero quantiser
+   would make them O(1) per q), and alpha (`k_alpha_est` +
+   alpha in `k_encode`, ~1 ms of a 2160p 4444 frame) as warp run coding.
 3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
    (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.

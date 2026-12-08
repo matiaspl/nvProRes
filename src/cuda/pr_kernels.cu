@@ -2,23 +2,29 @@
 /*
  * CUDA kernels. Each kernel calls the same pr_core.h / pr_slice.h /
  * pr_formats.h routines as the CPU reference, so the GPU output is the CPU
- * output: the per-thread arithmetic is identical and only the iteration
- * order across threads differs.
+ * output: the per-coefficient arithmetic is identical and only the
+ * iteration order differs. Rate estimation and entropy coding of a slice
+ * plane may run on a whole warp (pr_warp.cuh), which works out the coder's
+ * context with ballots and shuffles; everything else is one thread per
+ * output.
  *
  * Encoder pipeline (one frame):
  *   k_unpack        caller image -> 10-bit planes           thread / sample unit
  *   k_fdct          10-bit integer FDCT, all planes         thread / 8x8 block
  *                   (coefficients stored scan-major, see ScanMajor)
  *   k_alpha_est     alpha rate estimate + exact size        thread / slice
- *   k_est_planes    plane bits and error, min..max quant    thread / (slice, plane, q)
+ *   k_est_planes_*  plane bits and error, min..max quant    warp or thread /
+ *                                                           (slice, plane, q)
  *   k_est_q         sums per quantiser, overquant start     thread / slice
  *   overquant search, two passes over q = max_quant+1 .. 128:
  *     k_oq_bound_all  one lower bound for the whole pass    thread / slice
  *     k_oq_bound      lower bound per q; the q that may     thread / (slice, q)
  *                     fit go to a work list
- *     k_est_work      estimates of the work list            thread / (item, plane), grid-stride
+ *     k_est_work      estimates of the work list            warp or thread /
+ *                                                           (item, plane), grid-stride
  *     k_overquant     first q that fits, as prores_ks       thread / slice
- *   k_force_sizes   (fixed qscale instead of the estimation above)
+ *   k_force_sizes   (fixed qscale instead of the estimation  warp / (slice, plane)
+ *                   above)
  *   k_trellis_start / k_trellis_step / k_trellis_finish
  *                   per-row quantiser trellis, one launch   thread / (MB row, q)
  *                   per slice column
@@ -26,7 +32,8 @@
  *   k_row_sizes     sum of slice sizes per MB row           thread / MB row
  *   k_layout        row offsets, frame/picture headers      1 thread
  *   k_encode        slice offset, slice table entry,
- *                   entropy coding into the final packet    thread / (slice, plane)
+ *                   entropy coding into the final packet    warp / (slice, DCT plane),
+ *                                                           alpha: thread / slice
  *   k_copy_out      frame -> caller buffer or mapped host   thread / 16 bytes
  *
  * Decoder pipeline:
@@ -37,6 +44,7 @@
  *   k_pack          planes -> caller format                 thread / sample unit
  */
 #include "pr_cuda.h"
+#include "pr_warp.cuh"
 
 
 namespace nvpr {
@@ -64,6 +72,17 @@ __device__ __forceinline__ unsigned thread_index()
 {
     return blockIdx.x * blockDim.x + threadIdx.x;
 }
+
+// Warp kernels: kWarps warps per block, one task per warp.
+constexpr int kWarps = kThreads / 32;
+
+inline dim3 warp_grid(long long warps, unsigned y = 1)
+{
+    return dim3((unsigned)((warps + kWarps - 1) / kWarps), y);
+}
+
+__device__ __forceinline__ unsigned warp_index() { return thread_index() >> 5; }
+__device__ __forceinline__ int warp_in_block() { return (int)(threadIdx.x >> 5); }
 
 // 16-byte accesses: 8 samples or coefficients at once.
 __device__ __forceinline__ bool aligned16(const void* p) { return ((uintptr_t)p & 15) == 0; }
@@ -183,7 +202,13 @@ __device__ __forceinline__ int* qest_slot(const EncParams& P, int si, int p, int
     return P.qest + (((size_t)si * 3 + p) * QEST_SLOTS + j) * 2;
 }
 
-__device__ __forceinline__ void est_plane_into(const EncParams& P, int si, int p, int q0, int j)
+// Plane p of slice si at quantiser q0 + j into its qest slot, by one
+// thread (the serial walk of pr_core.h) or by a whole warp (pr_warp.cuh;
+// t is the warp's table space). A warp finishes one estimate many times
+// sooner, but issues ~1.5-2x the instructions of a thread, so the
+// per-thread form wins once there are enough estimates to fill the GPU
+// (P.serial_threads; measured on an RTX 4000 Ada).
+__device__ __forceinline__ void est_plane_thread(const EncParams& P, int si, int p, int q0, int j)
 {
     const SliceGeom s = P.slices[si];
     int error = 0;
@@ -194,15 +219,42 @@ __device__ __forceinline__ void est_plane_into(const EncParams& P, int si, int p
     out[1] = error;
 }
 
-// Every (slice, plane) at quantisers q0 .. q0 + n - 1. Lanes of one
-// (slice, plane) stay adjacent so they share coefficient loads.
+__device__ __forceinline__ void est_plane_warp(const EncParams& P, WarpQTable& t, int si, int p,
+                                               int q0, int j)
+{
+    const SliceGeom s = P.slices[si];
+    const uint8_t* mat = plane_mat(P, p);
+    warp_qtable(t, P.tables + TAB_SCAN, mat, q0 + j);
+    int error = 0;
+    const int bits = warp_estimate_plane(&error, slice_coeff(P, p, si), s.mbs * P.g.bpm[p], t, mat,
+                                         q0 + j);
+    if (lane_id() == 0) {
+        int* out = qest_slot(P, si, p, j);
+        out[0] = bits;
+        out[1] = error;
+    }
+    __syncwarp();   // t is reused
+}
+
+// Every (slice, plane) at quantisers q0 .. q0 + n - 1. Thread per estimate;
+// lanes of one (slice, plane) stay adjacent so they share coefficient loads.
 // grid.y = plane.
-__global__ void k_est_planes(EncParams P, int q0, int n)
+__global__ void k_est_planes_thread(EncParams P, int q0, int n)
 {
     const unsigned i = thread_index();
     const int si = (int)(i / (unsigned)n), j = (int)(i - (unsigned)si * (unsigned)n);
     if (si >= P.g.total_slices) return;
-    est_plane_into(P, si, (int)blockIdx.y, q0, j);
+    est_plane_thread(P, si, (int)blockIdx.y, q0, j);
+}
+
+// The same, warp per estimate.
+__global__ void k_est_planes_warp(EncParams P, int q0, int n)
+{
+    __shared__ WarpQTable tab[kWarps];
+    const unsigned w = warp_index();
+    const int si = (int)(w / (unsigned)n), j = (int)(w - (unsigned)si * (unsigned)n);
+    if (si >= P.g.total_slices) return;
+    est_plane_warp(P, tab[warp_in_block()], si, (int)blockIdx.y, q0, j);
 }
 
 // Overquant pass over quantisers q0 .. q0 + n - 1, step 1: thread per
@@ -264,14 +316,25 @@ __global__ void k_oq_bound_all(EncParams P, int q0, int n)
     P.qall[si] = all_over;
 }
 
-// Step 2: the plane estimates of the work list, grid-stride. grid.y = plane.
+// Step 2: the plane estimates of the work list, grid-stride, a thread or
+// a warp per item depending on the list's length (est_plane_thread).
+// grid.y = plane.
 __global__ void k_est_work(EncParams P, int q0, int list)
 {
+    __shared__ WarpQTable tab[kWarps];
     const int count = *(volatile int*)&P.work_count[list];
     const int p = (int)blockIdx.y;
-    for (int t = (int)thread_index(); t < count; t += (int)(gridDim.x * blockDim.x)) {
+    if ((long long)count * 3 >= P.serial_threads) {
+        for (int t = (int)thread_index(); t < count; t += (int)(gridDim.x * blockDim.x)) {
+            const int w = P.work[t];
+            est_plane_thread(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
+        }
+        return;
+    }
+    const int stride = (int)(gridDim.x * kWarps);
+    for (int t = (int)warp_index(); t < count; t += stride) {
         const int w = P.work[t];
-        est_plane_into(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
+        est_plane_warp(P, tab[warp_in_block()], w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
     }
 }
 
@@ -361,20 +424,25 @@ __global__ void k_overquant(EncParams P, int q0, int n)
     e.score[mq + 1] = prev_error;
 }
 
+// Fixed quantiser: warp per (slice, plane). grid.y = plane.
 __global__ void k_force_sizes(EncParams P)
 {
+    __shared__ WarpQTable tab[kWarps];
     const EncGeom& g = P.g;
-    const int si = (int)thread_index();
+    const int si = (int)warp_index();
+    const int p = (int)blockIdx.y;
     if (si >= g.total_slices) return;
     const SliceGeom s = P.slices[si];
     SliceEst& e = P.est[si];
-    const uint8_t* scan = P.tables + TAB_SCAN;
-    for (int p = 0; p < 3; p++) {
-        int err = 0;
-        e.bytes[0][p] = (uint16_t)(estimate_plane(&err, slice_coeff(P, p, si),
-                                                  s.mbs * g.bpm[p], scan, plane_mat(P, p),
-                                                  g.force_quant) >> 3);
-    }
+    WarpQTable& t = tab[warp_in_block()];
+    const uint8_t* mat = plane_mat(P, p);
+    warp_qtable(t, P.tables + TAB_SCAN, mat, g.force_quant);
+    int err = 0;
+    const int bits = warp_estimate_plane(&err, slice_coeff(P, p, si), s.mbs * g.bpm[p], t, mat,
+                                         g.force_quant);
+    if (lane_id() != 0) return;
+    e.bytes[0][p] = (uint16_t)(bits >> 3);
+    if (p) return;
     e.alpha_bytes = 0;
     if (g.alpha_bits) {
         AlphaFetch af;
@@ -487,42 +555,74 @@ __global__ void k_layout(EncParams P)
     }
 }
 
-// grid.y = plane
-__global__ void k_encode(EncParams P)
+// Packet offset of slice si: its row's offset plus the slices before it.
+__device__ __forceinline__ uint32_t slice_offset(const EncParams& P, int si)
 {
-    const EncGeom& g = P.g;
-    const int si = (int)thread_index();
-    const int p = (int)blockIdx.y;
-    if (si >= g.total_slices) return;
-    if (P.result[1] != 0 || P.result[0] > P.capacity) return;
-    const SliceGeom s = P.slices[si];
-    const int hs = slice_header_size(g);
-    const int r = si / g.slices_width, first = r * g.slices_width;
+    const int r = si / P.g.slices_width, first = r * P.g.slices_width;
     uint32_t offset = P.row_start[r];
     for (int k = first; k < si; k++) offset += P.size[k];
+    return offset;
+}
+
+__device__ __forceinline__ bool encode_skipped(const EncParams& P)
+{
+    return P.result[1] != 0 || P.result[0] > P.capacity;
+}
+
+// The alpha plane of slice si, by one thread (the serial run coder).
+__device__ __forceinline__ void encode_alpha_slice(const EncParams& P, int si)
+{
+    const EncGeom& g = P.g;
+    const SliceGeom s = P.slices[si];
     int pb[4] = { 0, 0, 0, 0 };
     for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
-    uint8_t* out = P.dst + offset;
-    if (p == 0) {
-        // this slice's entry in its picture's slice size table
+    uint8_t* out = P.dst + slice_offset(P, si) + slice_header_size(g) + pb[0] + pb[1] + pb[2];
+    BitWriter bw;
+    bw.init(out, (uint32_t)pb[3]);
+    AlphaFetch af;
+    af.init(g, alpha_view(P), s);
+    encode_alpha(bw, s.mbs * 256, g.alpha_bits, af);
+    if (bw.over || bw.pos != (uint32_t)pb[3]) atomicOr(&P.result[2], 1u);
+}
+
+// grid.y = plane. DCT planes (0-2): warp per slice; the plane-0 warp also
+// writes the slice header and the slice's size table entry. Alpha (3):
+// thread per slice, in the same launch (the grid has more blocks than
+// alpha needs). Putting alpha first in the grid cut a single frame's
+// latency but lost throughput with frames in flight.
+__global__ void k_encode(EncParams P)
+{
+    __shared__ WarpQTable tab[kWarps];
+    __shared__ WarpRing ring[kWarps];
+    const EncGeom& g = P.g;
+    const int p = (int)blockIdx.y;
+    if (encode_skipped(P)) return;
+    if (p == 3) {
+        const int si = (int)thread_index();
+        if (si < g.total_slices) encode_alpha_slice(P, si);
+        return;
+    }
+    const int si = (int)warp_index();
+    if (si >= g.total_slices) return;
+    const SliceGeom s = P.slices[si];
+    int pb[4] = { 0, 0, 0, 0 };
+    for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
+    uint8_t* out = P.dst + slice_offset(P, si);
+    if (p == 0 && lane_id() == 0) {
         const int pic_first_row = s.picture * g.mb_height;
         const uint32_t table = P.row_start[pic_first_row] - picture_header_bytes(g) + 8;
         put_be16(P.dst + table + 2 * (si - s.picture * g.slices_per_picture), P.size[si]);
         write_slice_header(g, out, P.quant[si], pb);
     }
-    out += hs;
+    out += slice_header_size(g);
     for (int k = 0; k < p; k++) out += pb[k];
-    BitWriter bw;
-    bw.init(out, (uint32_t)pb[p]);
-    if (p < 3) {
-        encode_plane(bw, slice_coeff(P, p, si), s.mbs * g.bpm[p], P.tables + TAB_SCAN,
-                     plane_mat(P, p), P.quant[si]);
-    } else {
-        AlphaFetch af;
-        af.init(g, alpha_view(P), s);
-        encode_alpha(bw, s.mbs * 256, g.alpha_bits, af);
-    }
-    if (bw.over || bw.pos != (uint32_t)pb[p]) atomicOr(&P.result[2], 1u);
+    WarpQTable& t = tab[warp_in_block()];
+    const uint8_t* mat = plane_mat(P, p);
+    warp_qtable(t, P.tables + TAB_SCAN, mat, P.quant[si]);
+    const uint32_t bytes = warp_encode_plane(&ring[warp_in_block()], out, (uint32_t)pb[p],
+                                             slice_coeff(P, p, si), s.mbs * g.bpm[p], t, mat,
+                                             P.quant[si]);
+    if (lane_id() == 0 && bytes != (uint32_t)pb[p]) atomicOr(&P.result[2], 1u);
 }
 
 // Copies the coded frame (result[0] bytes) to dst, unless coding failed or
@@ -690,7 +790,7 @@ void launch_fdct(const EncParams& p, cudaStream_t stream)
 
 void launch_force_sizes(const EncParams& p, cudaStream_t stream)
 {
-    PR_LAUNCH(k_force_sizes, pr_grid(p.g.total_slices), stream, p);
+    PR_LAUNCH(k_force_sizes, warp_grid(p.g.total_slices, 3), stream, p);
 }
 
 void launch_estimate(const EncParams& p, cudaStream_t stream)
@@ -698,7 +798,11 @@ void launch_estimate(const EncParams& p, cudaStream_t stream)
     const EncGeom& g = p.g;
     if (g.alpha_bits) PR_LAUNCH(k_alpha_est, pr_grid(g.total_slices), stream, p);
     const int nq = g.max_quant - g.min_quant + 1;
-    PR_LAUNCH(k_est_planes, pr_grid((long long)g.total_slices * nq, 3), stream, p, g.min_quant, nq);
+    const long long ests = (long long)g.total_slices * nq;
+    if (ests * 3 >= p.serial_threads)
+        PR_LAUNCH(k_est_planes_thread, pr_grid(ests, 3), stream, p, g.min_quant, nq);
+    else
+        PR_LAUNCH(k_est_planes_warp, warp_grid(ests, 3), stream, p, g.min_quant, nq);
     PR_LAUNCH(k_est_q, pr_grid(g.total_slices), stream, p);
     // Overquant search up to q = 128 in two passes: the first quantisers
     // above max_quant, where ordinary content settles, then all the rest at
@@ -714,8 +818,8 @@ void launch_estimate(const EncParams& p, cudaStream_t stream)
         const long long items = (long long)g.total_slices * n;
         PR_LAUNCH(k_oq_bound_all, pr_grid(g.total_slices), stream, p, q0, n);
         PR_LAUNCH(k_oq_bound, pr_grid(items), stream, p, q0, n, k);
-        // Enough blocks to fill the device; each thread loops over the list.
-        const long long blocks = pr_min(p.work_blocks, (int)((items + kThreads - 1) / kThreads));
+        // Enough blocks to fill the device; each warp loops over the list.
+        const long long blocks = pr_min(p.work_blocks, (int)((items + kWarps - 1) / kWarps));
         PR_LAUNCH(k_est_work, dim3((unsigned)blocks, 3), stream, p, q0, k);
         PR_LAUNCH(k_overquant, pr_grid(g.total_slices), stream, p, q0, n);
     }
@@ -743,7 +847,7 @@ void launch_layout(const EncParams& p, cudaStream_t stream)
 
 void launch_encode(const EncParams& p, cudaStream_t stream)
 {
-    PR_LAUNCH(k_encode, pr_grid(p.g.total_slices, (unsigned)p.g.num_planes), stream, p);
+    PR_LAUNCH(k_encode, warp_grid(p.g.total_slices, (unsigned)p.g.num_planes), stream, p);
 }
 
 void launch_copy_out(const uint8_t* src, uint64_t src_cap, uint8_t* dst, uint64_t dst_cap,

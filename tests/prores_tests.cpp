@@ -465,6 +465,40 @@ void test_coder_paths()
     for (int i = 0; i < 7; i++) bad += dc_codebook(i) != dc_ref[i];
     CHECK(bad == 0, "codebook tables: %d mismatches", bad);
 
+    // vlc_codeword (the GPU warp coder's form) writes what encode_vlc writes
+    // and is as long as estimate_vlc says, for every codebook in use.
+    {
+        std::vector<uint32_t> books = { FIRST_DC_CB };
+        for (int i = 0; i < 8; i++) books.push_back(dc_codebook(i));
+        for (int i = 0; i < 16; i++) books.push_back(run_to_cb(i));
+        for (int i = 0; i < 10; i++) books.push_back(lev_to_cb(i));
+        long long cw_bad = 0;
+        for (uint32_t cb : books) {
+            for (int val = 0; val < (1 << 17); val++) {
+                uint8_t o1[16] = { 0 }, o2[16] = { 0 };
+                BitWriter w1, w2;
+                w1.init(o1, sizeof(o1));
+                w2.init(o2, sizeof(o2));
+                w1.put(3, 5);   // start off byte alignment
+                w2.put(3, 5);
+                encode_vlc(w1, cb, val);
+                int len = 0;
+                const uint32_t v = vlc_codeword(cb, val, &len);
+                if (len > 32) {
+                    w2.put(len - 32, 0);
+                    w2.put(32, v);
+                } else {
+                    w2.put(len, v);
+                }
+                w1.flush();
+                w2.flush();
+                cw_bad += len != estimate_vlc(cb, val) || v >= (1u << 18) || w1.pos != w2.pos ||
+                          std::memcmp(o1, o2, w1.pos) != 0 || (len < 32 && (v >> len));
+            }
+        }
+        CHECK(cw_bad == 0, "vlc_codeword vs encode_vlc: %lld mismatches", cw_bad);
+    }
+
     uint8_t mat[64];
     for (int k = 0; k < 64; k++) mat[k] = (uint8_t)(4 + (k * 7) % 60);
     uint32_t seed = 12345;

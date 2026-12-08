@@ -530,6 +530,28 @@ PR_HD int estimate_vlc(uint32_t codebook, int val)
     return (val >> rice_order) + (int)rice_order + 1;
 }
 
+// The codeword encode_vlc writes, as one (length, value) pair: *len bits in
+// all, of which only the low bits of the return value can be set (the
+// Exp-Golomb prefix is zeros). The value has at most 18 significant bits
+// for val < 2^17, even when *len is over 32. The GPU's warp coder places
+// codewords this way; prores_tests checks it against encode_vlc.
+PR_HD uint32_t vlc_codeword(uint32_t codebook, int val, int* len)
+{
+    uint32_t switch_bits = (codebook & 3) + 1;
+    uint32_t rice_order = codebook >> 5;
+    uint32_t exp_order = (codebook >> 2) & 7;
+    int switch_val = (int)(switch_bits << rice_order);
+
+    if (val >= switch_val) {
+        val -= switch_val - (1 << exp_order);
+        int exponent = pr_log2((uint32_t)val);
+        *len = exponent * 2 - (int)exp_order + (int)switch_bits + 1;
+        return (uint32_t)val;
+    }
+    *len = (val >> rice_order) + (int)rice_order + 1;
+    return (1u << rice_order) | ((uint32_t)val & ((1u << rice_order) - 1));
+}
+
 PR_HD int get_sign(int x) { return x >> 31; }
 PR_HD int make_code(int x) { return (int)((uint32_t)x * 2u) ^ get_sign(x); }
 
