@@ -1,0 +1,123 @@
+nvProRes GPU build/test/benchmark  2026-12-07 23:31 UTC
+host: localhost  cpu: AMD EPYC 9474F 48-Core Processor x 4 threads
+source: /root/nvprores_warp/src (47cb5fa)
+gpu: NVIDIA RTX 4000 Ada Generation, 615.71.09, 20475 MiB, 8.9
+nvcc: /usr/local/cuda/bin/nvcc (13.1)  arch: sm_89
+
+== build nvProRes
+ok   built and installed into /root/nvprores_warp/bench/prefix
+
+== build FFmpeg 9.1 (with x86 SIMD) + prores_cuda
+ok   ffmpeg version n9.1
+
+== correctness
+skipped (GPU_BENCH_SKIP_CHECKS)
+
+== speed: library API (encode from / decode to host memory)
+   bench 1920x1080 yuv422p10 HQ, 60 frames
+     cpu  encode    11.3 fps (7.7 Mbit/frame)  decode    90.5 fps  (pageable host memory)
+     cuda encode   645.0 fps (7.7 Mbit/frame)  decode   574.8 fps  (pageable host memory)
+     cuda decode  1431.0 fps with 3 frames in flight (pageable host memory)
+     cuda encode  1041.3 fps with 3 frames in flight, packets copied (pageable host memory)
+     cuda encode   988.2 fps with 3 frames in flight, packets handed over (pageable host memory)
+     cuda encode   774.9 fps (7.7 Mbit/frame)  decode   696.3 fps  (page-locked host memory)
+     cuda decode  1629.1 fps with 3 frames in flight (page-locked host memory)
+     cuda encode  1021.7 fps with 3 frames in flight, packets copied (page-locked host memory)
+     cuda encode  1031.8 fps with 3 frames in flight, packets handed over (page-locked host memory)
+   bench 3840x2160 yuv422p10 HQ, 60 frames
+     cpu  encode     2.9 fps (30.6 Mbit/frame)  decode    22.8 fps  (pageable host memory)
+     cuda encode   180.2 fps (30.6 Mbit/frame)  decode   261.2 fps  (pageable host memory)
+     cuda decode   407.9 fps with 3 frames in flight (pageable host memory)
+     cuda encode   318.7 fps with 3 frames in flight, packets copied (pageable host memory)
+     cuda encode   317.3 fps with 3 frames in flight, packets handed over (pageable host memory)
+     cuda encode   225.2 fps (30.6 Mbit/frame)  decode   322.3 fps  (page-locked host memory)
+     cuda decode   447.6 fps with 3 frames in flight (page-locked host memory)
+     cuda encode   322.3 fps with 3 frames in flight, packets copied (page-locked host memory)
+     cuda encode   334.8 fps with 3 frames in flight, packets handed over (page-locked host memory)
+   bench 3840x2160 yuva444p10 4444, 30 frames
+     cpu  encode     2.8 fps (120.1 Mbit/frame)  decode    10.3 fps  (pageable host memory)
+     cuda encode   119.0 fps (120.1 Mbit/frame)  decode    82.7 fps  (pageable host memory)
+     cuda decode   147.6 fps with 3 frames in flight (pageable host memory)
+     cuda encode   170.9 fps with 3 frames in flight, packets copied (pageable host memory)
+     cuda encode   212.6 fps with 3 frames in flight, packets handed over (pageable host memory)
+     cuda encode   170.5 fps (120.1 Mbit/frame)  decode   106.4 fps  (page-locked host memory)
+     cuda decode    88.1 fps with 3 frames in flight (page-locked host memory)
+     cuda encode   248.9 fps with 3 frames in flight, packets copied (page-locked host memory)
+     cuda encode   266.4 fps with 3 frames in flight, packets handed over (page-locked host memory)
+FFmpeg runs with GLIBC_TUNABLES=glibc.malloc.hugetlb=1
+
+== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same frames)
+
+-- hq_2160: 3840x2160 yuv422p10le, 120 frames, -profile:v hq, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output; 600 frames: the source read 5 times)
+     FFmpeg alone (no encode)      195.6 fps  (3.07 s)  (reading and passing the frames)
+     prores_ks (FFmpeg)              0.3 fps  (230.95 s)  (60 frames)
+     prores_cuda -backend cpu        0.2 fps  (273.62 s)  (60 frames)
+     prores_cuda -backend cuda     140.1 fps  (4.28 s)
+       ... -frames_in_flight 1      99.4 fps  (6.04 s)
+     FFmpeg alone + hwupload       164.4 fps  (3.65 s)  (reading and uploading, no encode)
+     prores_cuda, CUDA frames      171.5 fps  (3.50 s)  (includes hwupload)
+     startup, 1 frame: FFmpeg alone 0.01 s, prores_cuda 0.21 s
+     packets: identical (795428194 bytes)
+   decode (packets -> yuv422p10le frames, null output; 600 frames, C decoders 120)
+     prores (FFmpeg, SIMD)          21.5 fps  (27.95 s)
+     prores -cpuflags 0 (C)         17.5 fps  (6.84 s)
+     prores_cuda -backend cpu       12.1 fps  (9.89 s)
+     prores_cuda -backend cuda      99.6 fps  (6.02 s)
+     startup, 1 frame: prores 0.40 s, prores_cuda 0.12 s
+
+-- 4444a_2160: 3840x2160 yuva444p10le, 60 frames, -profile:v 4444, source: testsrc2 + noise=alls=8:allf=t
+   encode (raw frames in RAM -> packets, null output; 300 frames: the source read 5 times)
+     FFmpeg alone (no encode)       75.7 fps  (3.96 s)  (reading and passing the frames)
+     prores_ks (FFmpeg)              2.4 fps  (12.38 s)  (30 frames)
+     prores_cuda -backend cpu        1.8 fps  (16.30 s)  (30 frames)
+     prores_cuda -backend cuda      60.8 fps  (4.94 s)
+       ... -frames_in_flight 1      65.8 fps  (4.56 s)
+     FFmpeg alone + hwupload        66.6 fps  (4.50 s)  (reading and uploading, no encode)
+     prores_cuda, CUDA frames       66.3 fps  (4.52 s)  (includes hwupload)
+     startup, 1 frame: FFmpeg alone 0.02 s, prores_cuda 0.25 s
+     packets: identical (2011003451 bytes)
+   decode (packets -> yuva444p10le frames, null output; 150 frames, C decoders 30)
+     prores (FFmpeg, SIMD)          failed
+     prores -cpuflags 0 (C)         failed
+     prores_cuda -backend cpu       failed
+     prores_cuda -backend cuda      failed
+     startup, 1 frame: prores failed, prores_cuda failed
+
+-- hq_2160_clean: 3840x2160 yuv422p10le, 120 frames, -profile:v hq, source: testsrc2
+   encode (raw frames in RAM -> packets, null output; 600 frames: the source read 5 times)
+     FFmpeg alone (no encode)      187.5 fps  (3.20 s)  (reading and passing the frames)
+     prores_ks (FFmpeg)              4.1 fps  (14.66 s)  (60 frames)
+     prores_cuda -backend cpu        5.8 fps  (10.27 s)  (60 frames)
+     prores_cuda -backend cuda     147.7 fps  (4.06 s)
+       ... -frames_in_flight 1      98.7 fps  (6.08 s)
+     FFmpeg alone + hwupload       161.0 fps  (3.73 s)  (reading and uploading, no encode)
+     prores_cuda, CUDA frames      156.6 fps  (3.83 s)  (includes hwupload)
+     startup, 1 frame: FFmpeg alone 0.01 s, prores_cuda 0.17 s
+     packets: identical (66275540 bytes)
+   decode (packets -> yuv422p10le frames, null output; 600 frames, C decoders 120)
+     prores (FFmpeg, SIMD)         136.7 fps  (4.39 s)
+     prores -cpuflags 0 (C)         88.2 fps  (1.36 s)
+     prores_cuda -backend cpu       36.9 fps  (3.25 s)
+     prores_cuda -backend cuda     349.0 fps  (1.72 s)
+     startup, 1 frame: prores 0.06 s, prores_cuda 0.06 s
+
+-- 4444a_2160_clean: 3840x2160 yuva444p10le, 60 frames, -profile:v 4444, source: testsrc2
+   encode (raw frames in RAM -> packets, null output; 300 frames: the source read 5 times)
+     FFmpeg alone (no encode)       76.7 fps  (3.91 s)  (reading and passing the frames)
+     prores_ks (FFmpeg)              3.9 fps  (7.76 s)  (30 frames)
+     prores_cuda -backend cpu        5.1 fps  (5.89 s)  (30 frames)
+     prores_cuda -backend cuda      67.3 fps  (4.46 s)
+       ... -frames_in_flight 1      66.1 fps  (4.54 s)
+     FFmpeg alone + hwupload        71.1 fps  (4.22 s)  (reading and uploading, no encode)
+     prores_cuda, CUDA frames       70.7 fps  (4.24 s)  (includes hwupload)
+     startup, 1 frame: FFmpeg alone 0.01 s, prores_cuda 0.19 s
+     packets: identical (63794008 bytes)
+   decode (packets -> yuva444p10le frames, null output; 300 frames, C decoders 60)
+     prores (FFmpeg, SIMD)          86.9 fps  (3.45 s)
+     prores -cpuflags 0 (C)         50.5 fps  (1.19 s)
+     prores_cuda -backend cpu       20.5 fps  (2.92 s)
+     prores_cuda -backend cuda     169.0 fps  (1.77 s)
+     startup, 1 frame: prores 0.10 s, prores_cuda 0.10 s
+
+done. logs: /root/nvprores_warp/bench/logs

@@ -1,5 +1,12 @@
 # Benchmark: RTX 4000 Ada, 2026-12-07, host frames (plan item 32)
 
+> **Correction.** These FFmpeg runs are short (480 frames at 1080p, under a
+> second of encoding), and each `prores_cuda` run also pays 0.17-0.3 s of
+> CUDA context creation that FFmpeg alone does not. That, not the copy,
+> made most of the gap to FFmpeg alone: over 4,800 frames host frames reach
+> 72-86% of FFmpeg alone at 1080p, and match it at 2160p without huge
+> pages. See [long runs](2026-12-07-rtx4000ada-long-runs.md).
+
 Plan item 32: through FFmpeg, `prores_cuda` fed ordinary host frames ran at
 262-275 fps at 1080p, while FFmpeg alone reads the same frames at ~700 fps.
 Same machine and setup as the [hwupload note](2026-12-06-rtx4000ada-hwupload.md).

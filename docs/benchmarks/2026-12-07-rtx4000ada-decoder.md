@@ -1,5 +1,14 @@
 # Benchmark: RTX 4000 Ada, 2026-12-07, decoder (plan items 12, 18, 20, 21)
 
+> **Correction.** The FFmpeg decode figures on this page are too high: from
+> `fd15396` on, `gpu_bench.sh` divided the case's whole frame count by the
+> time to decode a file holding only the encode check's frames. Divide by
+> 4 at 1080p and by 2 at 2160p (HQ and 4444); clean 1080p HQ through
+> `prores_cuda` was about 870 fps, not 3478. The relative comparisons
+> stand, since every decoder was measured the same way. The library rows
+> and the item 20 table are not affected. Corrected figures, over longer
+> runs: [long runs](2026-12-07-rtx4000ada-long-runs.md).
+
 Before this work, `prores_cuda` decoded clean 1080p HQ through FFmpeg at
 roughly the rate of FFmpeg's own SIMD `prores` decoder (plan item 21).
 Same machine and setup as the [host frames note](2026-12-07-rtx4000ada-host-frames.md).
