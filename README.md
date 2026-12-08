@@ -45,8 +45,7 @@ for every test:
      headers ....................... k_layout       one thread (walks rows)
         |
    Rice / Exp-Golomb + alpha runs,
-   written into the final packet ... k_encode       warp / (slice, DCT plane),
-                                                    alpha: thread / slice
+   written into the final packet ... k_encode       warp / (slice, plane)
         |
  ProRes frame (host or CUDA memory)
 ```
@@ -116,6 +115,10 @@ Point-in-time measurements, each tied to a commit and a machine:
   overquant bounds from a per-plane histogram of nonzero levels; GPU time
   per 1080p HQ frame 1.30-1.41 → 0.89-1.08 ms, library one at a time
   542-649 → 600-730 fps
+- [2026-12-07, RTX 4000 Ada, warp alpha](docs/benchmarks/2026-12-07-rtx4000ada-warp-alpha.md):
+  alpha estimated and coded by a warp per slice; GPU time per 2160p
+  4444 + alpha frame 2.93 → 2.11 ms (`testsrc2`), 7.58 → 5.92 ms (noise
+  in every plane); library 2160p 4444 one at a time 134 → 171 fps
 
 Latest results: the [decoder run](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md)
 from `676a225`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -450,7 +453,11 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   codebook) comes from a ballot and shuffles. Each codeword is still the one
   `pr_core.h` computes (`vlc_codeword`, checked against `encode_vlc` by
   `prores_tests`). Coded bits collect in a per-warp ring of 32-bit words in
-  shared memory and go to the packet a word at a time.
+  shared memory and go to the packet a word at a time. Alpha's run coder
+  works the same way over the slice's samples in row order: a ballot of
+  the samples that differ from their predecessor gives every run
+  (`alpha_diff_code` and `alpha_run_code`, checked against
+  `put_alpha_diff` and `put_alpha_run`).
 - **Cheap paths.** Quantiser division is a
   multiply by an exact 32-bit reciprocal (`QDiv` in `pr_core.h`, checked
   against the hardware divide for every divisor up to 2^15 and every
@@ -517,8 +524,6 @@ which happens on noisy 10-bit content. This library reproduces the C version.
 - **Known performance limits**, from the hardware profile:
   - the overquant estimates (`k_est_work`) are about half of a 1080p HQ
     frame's GPU time (0.25-0.47 ms of 0.9-1.1 ms);
-  - alpha is estimated and coded by one thread per slice (about 1 ms of a
-    2160p 4444 + alpha frame);
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane (0.6 ms of a clean 1080p
     frame, against 0.06 ms for the IDCT); frames in flight hide it, but

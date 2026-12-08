@@ -12,7 +12,7 @@
  *   k_unpack        caller image -> 10-bit planes           thread / sample unit
  *   k_fdct          10-bit integer FDCT, all planes         thread / 8x8 block
  *                   (coefficients stored scan-major, see ScanMajor)
- *   k_alpha_est     alpha rate estimate + exact size        thread / slice
+ *   k_alpha_est     alpha rate estimate + exact size        warp / slice
  *   k_est_planes_*  plane bits and error, min..max quant    warp or thread /
  *                                                           (slice, plane, q)
  *   k_est_q         sums per quantiser, overquant start     thread / slice
@@ -34,8 +34,7 @@
  *   k_row_sizes     sum of slice sizes per MB row           thread / MB row
  *   k_layout        row offsets, frame/picture headers      1 thread
  *   k_encode        slice offset, slice table entry,
- *                   entropy coding into the final packet    warp / (slice, DCT plane),
- *                                                           alpha: thread / slice
+ *                   entropy coding into the final packet    warp / (slice, plane)
  *   k_copy_out      frame -> caller buffer or mapped host   thread / 16 bytes
  *
  * Decoder pipeline:
@@ -177,16 +176,20 @@ __device__ __forceinline__ PlaneView alpha_view(const EncParams& P)
     return v;
 }
 
+// Warp per slice: prores_ks's alpha estimate and the exact alpha size.
 __global__ void k_alpha_est(EncParams P)
 {
     const EncGeom& g = P.g;
-    const int si = (int)thread_index();
+    const int si = (int)warp_index();
     if (si >= g.total_slices) return;
-    const SliceGeom s = P.slices[si];
     AlphaFetch af;
-    af.init(g, alpha_view(P), s);
-    P.alpha_est[si] = estimate_alpha(s.mbs * 256, g.alpha_bits, af);
-    P.est[si].alpha_bytes = alpha_exact_bytes(af, s.mbs * 256);
+    af.init(g, alpha_view(P), P.slices[si]);
+    int est = 0, bytes = 0;
+    warp_estimate_alpha(af, P.slices[si].mbs * 256, &est, &bytes);
+    if (lane_id() == 0) {
+        P.alpha_est[si] = est;
+        P.est[si].alpha_bytes = bytes;
+    }
 }
 
 // Rate estimation. Each estimate of one plane of one slice at one
@@ -513,15 +516,17 @@ __global__ void k_force_sizes(EncParams P)
     int err = 0;
     const int bits = warp_estimate_plane(&err, slice_coeff(P, p, si), s.mbs * g.bpm[p], t, mat,
                                          g.force_quant);
+    int alpha_bytes = 0;
+    if (p == 0 && g.alpha_bits) {
+        AlphaFetch af;
+        af.init(g, alpha_view(P), s);
+        int est = 0;
+        warp_estimate_alpha(af, s.mbs * 256, &est, &alpha_bytes);
+    }
     if (lane_id() != 0) return;
     e.bytes[0][p] = (uint16_t)(bits >> 3);
     if (p) return;
-    e.alpha_bytes = 0;
-    if (g.alpha_bits) {
-        AlphaFetch af;
-        af.init(g, alpha_view(P), s);
-        e.alpha_bytes = alpha_exact_bytes(af, s.mbs * 256);
-    }
+    e.alpha_bytes = alpha_bytes;
     P.slot[si] = 0;
     P.quant[si] = g.force_quant;
 }
@@ -642,27 +647,8 @@ __device__ __forceinline__ bool encode_skipped(const EncParams& P)
     return P.result[1] != 0 || P.result[0] > P.capacity;
 }
 
-// The alpha plane of slice si, by one thread (the serial run coder).
-__device__ __forceinline__ void encode_alpha_slice(const EncParams& P, int si)
-{
-    const EncGeom& g = P.g;
-    const SliceGeom s = P.slices[si];
-    int pb[4] = { 0, 0, 0, 0 };
-    for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
-    uint8_t* out = P.dst + slice_offset(P, si) + slice_header_size(g) + pb[0] + pb[1] + pb[2];
-    BitWriter bw;
-    bw.init(out, (uint32_t)pb[3]);
-    AlphaFetch af;
-    af.init(g, alpha_view(P), s);
-    encode_alpha(bw, s.mbs * 256, g.alpha_bits, af);
-    if (bw.over || bw.pos != (uint32_t)pb[3]) atomicOr(&P.result[2], 1u);
-}
-
-// grid.y = plane. DCT planes (0-2): warp per slice; the plane-0 warp also
-// writes the slice header and the slice's size table entry. Alpha (3):
-// thread per slice, in the same launch (the grid has more blocks than
-// alpha needs). Putting alpha first in the grid cut a single frame's
-// latency but lost throughput with frames in flight.
+// grid.y = plane, a warp per slice. The plane-0 warp also writes the
+// slice header and the slice's size table entry.
 __global__ void k_encode(EncParams P)
 {
     __shared__ WarpQTable tab[kWarps];
@@ -670,17 +656,21 @@ __global__ void k_encode(EncParams P)
     const EncGeom& g = P.g;
     const int p = (int)blockIdx.y;
     if (encode_skipped(P)) return;
-    if (p == 3) {
-        const int si = (int)thread_index();
-        if (si < g.total_slices) encode_alpha_slice(P, si);
-        return;
-    }
     const int si = (int)warp_index();
     if (si >= g.total_slices) return;
     const SliceGeom s = P.slices[si];
     int pb[4] = { 0, 0, 0, 0 };
     for (int k = 0; k < g.num_planes; k++) pb[k] = slice_plane_bytes(P, si, k);
     uint8_t* out = P.dst + slice_offset(P, si);
+    if (p == 3) {
+        AlphaFetch af;
+        af.init(g, alpha_view(P), s);
+        const uint32_t bytes = warp_encode_alpha(&ring[warp_in_block()],
+                                                 out + slice_header_size(g) + pb[0] + pb[1] + pb[2],
+                                                 (uint32_t)pb[3], af, s.mbs * 256);
+        if (lane_id() == 0 && bytes != (uint32_t)pb[3]) atomicOr(&P.result[2], 1u);
+        return;
+    }
     if (p == 0 && lane_id() == 0) {
         const int pic_first_row = s.picture * g.mb_height;
         const uint32_t table = P.row_start[pic_first_row] - picture_header_bytes(g) + 8;
@@ -869,7 +859,7 @@ void launch_force_sizes(const EncParams& p, cudaStream_t stream)
 void launch_estimate(const EncParams& p, cudaStream_t stream)
 {
     const EncGeom& g = p.g;
-    if (g.alpha_bits) PR_LAUNCH(k_alpha_est, pr_grid(g.total_slices), stream, p);
+    if (g.alpha_bits) PR_LAUNCH(k_alpha_est, warp_grid(g.total_slices), stream, p);
     const int nq = g.max_quant - g.min_quant + 1;
     const long long ests = (long long)g.total_slices * nq;
     if (ests * 3 >= p.serial_threads)
