@@ -176,7 +176,8 @@ for b in "1920x1080 60 yuv422p10" "3840x2160 60 yuv422p10" "3840x2160 30 yuva444
 done
 
 # Same frames through FFmpeg's codecs and prores_cuda, in one binary.
-# Sources live in RAM; -benchmark gives wall time ("rtime").
+# Sources live in RAM; -benchmark gives wall time ("rtime"); -progress, the
+# frames written (ffrun checks them against the expected count).
 # GPU_BENCH_HUGETLB=1 runs FFmpeg with glibc.malloc.hugetlb=1. FFmpeg's
 # rawvideo demuxer allocates every frame afresh; at 2160p (33-66 MB, mmap'd
 # by glibc) faulting those pages in caps FFmpeg itself at ~22 fps for
@@ -191,18 +192,36 @@ shm=/dev/shm/nvprores_bench
 [ -d /dev/shm ] || shm=$work/tmp
 mkdir -p "$shm"
 trap 'rm -rf "$shm"' EXIT
-timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  rtime"
+# ffrun FRAMES ffmpeg-args... runs FFmpeg with -benchmark and -progress. It
+# sets $rtime (wall seconds) and succeeds only if FFmpeg exited 0, printed
+# its rtime line and wrote exactly FRAMES frames. The caller's count is what
+# a rate is divided by, so a run that stopped short (a shorter input, an
+# error after the first frames) would otherwise read as a fast one. On
+# failure $ffwhy says why.
+ffrun() {
+    local want=$1 out rc got
+    shift
+    rtime= ffwhy=
+    : > "$shm/progress"
+    out=$($ff -hide_banner -nostdin -benchmark -progress "$shm/progress" "$@" 2>&1)
+    rc=$?
+    got=$(sed -n 's/^frame=//p' "$shm/progress" | tail -1)
+    rtime=$(printf '%s\n' "$out" | sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p' | tail -1)
+    if [ "$rc" != 0 ]; then ffwhy="exit status $rc"
+    elif [ -z "$rtime" ]; then ffwhy="no rtime line"
+    elif [ "${got:-}" != "$want" ]; then ffwhy="${got:-no} of $want frames"
+    fi
+    [ -z "$ffwhy" ]
+}
+timeit() {   # timeit FRAMES ffmpeg-args... -> prints "fps  (rtime)", or why the run is not a sample
     local frames=$1
     shift
-    local t
-    t=$($ff -hide_banner -nostdin -benchmark "$@" 2>&1 | sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p' | tail -1)
-    [ -n "$t" ] && awk -v f="$frames" -v t="$t" 'BEGIN { printf "%8.1f fps  (%.2f s)", f / t, t }' ||
-        printf "    failed"
+    ffrun "$frames" "$@" || { printf "    failed (%s)" "$ffwhy"; return; }
+    awk -v f="$frames" -v t="$rtime" 'BEGIN { printf "%8.1f fps  (%.2f s)", f / t, t }'
 }
-secs() {   # secs ffmpeg-args... -> prints the run's wall time
-    local t
-    t=$($ff -hide_banner -nostdin -benchmark "$@" 2>&1 | sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p' | tail -1)
-    [ -n "$t" ] && printf "%.2f s" "$t" || printf "failed"
+secs() {   # secs ffmpeg-args... -> prints the wall time of a run of one frame
+    ffrun 1 "$@" || { printf "failed (%s)" "$ffwhy"; return; }
+    awk -v t="$rtime" 'BEGIN { printf "%.2f s", t }'
 }
 pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-12; }
 
@@ -237,7 +256,7 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
         say "     FFmpeg alone + hwupload    $(timeit "$runs" $hw -c:v wrapped_avframe -f null -)  (reading and uploading, no encode)"
         say "     prores_cuda, CUDA frames   $(timeit "$runs" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
-    say "     startup, 1 frame: FFmpeg alone $(secs $in -frames:v 1 -c:v wrapped_avframe -f null -), prores_cuda $(secs $in -frames:v 1 -c:v prores_cuda -backend cuda $opts -f null -)"
+    say "     one-frame wall time (start-up, the frame, drain): FFmpeg alone $(secs $in -frames:v 1 -c:v wrapped_avframe -f null -), prores_cuda $(secs $in -frames:v 1 -c:v prores_cuda -backend cuda $opts -f null -)"
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov" "$dec"
     $ff -v error -y $in -frames:v "$slow" -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1
@@ -265,7 +284,7 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     say "     prores -cpuflags 0 (C)     $(timeit "$dn" -cpuflags 0 -i "$dec" -f null -)"
     say "     prores_cuda -backend cpu   $(timeit "$dn" -c:v prores_cuda -backend cpu -i "$dec" -f null -)"
     say "     prores_cuda -backend cuda  $(timeit $((dn * (dl + 1))) -c:v prores_cuda -backend cuda -stream_loop "$dl" -i "$dec" -f null -)"
-    say "     startup, 1 frame: prores $(secs -i "$dec" -frames:v 1 -f null -), prores_cuda $(secs -c:v prores_cuda -backend cuda -i "$dec" -frames:v 1 -f null -)"
+    say "     one-frame wall time (start-up, the frame, drain): prores $(secs -i "$dec" -frames:v 1 -f null -), prores_cuda $(secs -c:v prores_cuda -backend cuda -i "$dec" -frames:v 1 -f null -)"
     rm -f "$dec"
 }
 
