@@ -269,13 +269,16 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
         say "     packets: DIFFER from prores_ks (see $elog)"
     fi
     # The decoders' input: the whole source, or prores_ks's SLOW frames if
-    # prores_cuda cannot encode it.
+    # prores_cuda cannot encode it (at noisy 2160p 4444 the whole source's
+    # packets do not fit in /dev/shm next to the source on an 8 GB tmpfs).
     local dn=$frames dl=$loops
+    rm -f "$shm/nv.mov"
     if ! $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$dec" >>"$elog" 2>&1 || [ ! -s "$dec" ]; then
-        cp "$shm/ks.mov" "$dec"
+        rm -f "$dec"
+        mv "$shm/ks.mov" "$dec"
         dn=$slow
     fi
-    rm -f "$src" "$shm/ks.mov" "$shm/nv.mov"
+    rm -f "$src" "$shm/ks.mov"
     say "   decode (packets -> $pix frames, null output; $((dn * (dl + 1))) frames, C decoders $dn)"
     say "     prores (FFmpeg, SIMD)      $(timeit $((dn * (dl + 1))) -stream_loop "$dl" -i "$dec" -f null -)"
     say "     prores -cpuflags 0 (C)     $(timeit "$dn" -cpuflags 0 -i "$dec" -f null -)"

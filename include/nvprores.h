@@ -210,6 +210,25 @@ NVPRORES_API int nvprores_device_copy(void* dst, const void* src, size_t bytes, 
 NVPRORES_API int nvprores_host_alloc(int device, size_t bytes, void** ptr);
 NVPRORES_API void nvprores_host_free(void* ptr);
 
+/* Page-lock host memory the caller already owns (cudaHostRegister), so that
+ * images and packets in it are transferred by DMA like nvprores_host_alloc
+ * memory. For buffers reused for many frames, such as a frame pool:
+ * registering costs about as much as copying the memory once.
+ *
+ * - Register a whole image or packet buffer; the library checks only where
+ *   each plane starts. Ranges are rounded out to whole pages, and a range
+ *   that shares a page with a registered one fails with
+ *   NVPRORES_ERR_INVALID_PARAMETER.
+ * - Unregister before the memory is freed or unmapped, and only once no
+ *   queued frame uses it. CUDA keeps the old pages locked otherwise: if the
+ *   address is later reused for new memory, transfers from it read the old
+ *   pages, and nothing reports an error.
+ * - unregister takes the pointer passed to register, and returns
+ *   NVPRORES_ERR_INVALID_PARAMETER for one that is not registered.
+ * Returns NVPRORES_ERR_NO_DEVICE in builds without CUDA or without a device. */
+NVPRORES_API int nvprores_host_register(int device, void* ptr, size_t bytes);
+NVPRORES_API int nvprores_host_unregister(void* ptr);
+
 /* The CUDA device ordinal that owns device memory `ptr`.
  * NVPRORES_ERR_INVALID_PARAMETER if ptr is not CUDA device memory. */
 NVPRORES_API int nvprores_device_of_pointer(const void* ptr, int* device);

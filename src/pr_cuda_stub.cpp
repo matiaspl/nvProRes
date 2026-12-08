@@ -36,6 +36,10 @@ int cuda_host_alloc(int, size_t, void** ptr)
 
 void cuda_host_free(void*) {}
 
+int cuda_host_register(int, void*, size_t) { return NVPRORES_ERR_NO_DEVICE; }
+
+int cuda_host_unregister(void*) { return NVPRORES_ERR_NO_DEVICE; }
+
 int cuda_copy(void*, const void*, size_t, int) { return NVPRORES_ERR_NO_DEVICE; }
 
 int cuda_pointer_device(const void*, int*) { return NVPRORES_ERR_NO_DEVICE; }
