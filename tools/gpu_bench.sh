@@ -197,8 +197,19 @@ fi
 say "FFmpeg runs with GLIBC_TUNABLES=${GLIBC_TUNABLES:-(unset)}"
 shm=/dev/shm/nvprores_bench
 [ -d /dev/shm ] || shm=$work/tmp
+rm -rf "$shm"   # what a run killed before its trap ran left behind
 mkdir -p "$shm"
 trap 'rm -rf "$shm"' EXIT
+shm_free_mb() { df -Pm "$shm" | awk 'NR == 2 { print $4 }'; }
+# frame_bytes SIZE PIXFMT -> bytes of a raw frame (16-bit samples)
+frame_bytes() {
+    local w=${1%x*} h=${1#*x}
+    case $2 in
+        yuv422p10le) echo $((w * h * 4)) ;;
+        *) echo $((w * h * 8)) ;;   # yuva444p10le, and anything unknown: the largest
+    esac
+}
+say "scratch files in $shm: $(shm_free_mb) MB free"
 nsys=
 if [ -z "${GPU_BENCH_NO_NSYS:-}" ]; then
     nsys=$(command -v nsys || true)
@@ -290,6 +301,21 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     case " ${GPU_BENCH_CASES:-all} " in *" all "*|*" $1 "*) ;; *) return ;; esac
     local name=$1 size=$2 pix=$3 frames=$4 slow=$5 loops=$6 opts=$7 vf=${8:-}
     local src=$shm/$name.yuv dec=$shm/dec.mov runs=$(( $4 * ($6 + 1) ))
+    # Scratch files: the raw source, and the packets of the SLOW frames from
+    # prores_ks and from prores_cuda (at most half the raw size each). The
+    # packets of the whole source go there too, but a decode falls back to
+    # prores_ks's when they do not fit. A case that cannot even start is
+    # skipped, not left to fail on a full /dev/shm with a confusing log.
+    rm -f "$shm"/*.yuv "$shm"/*.mov   # an earlier case that stopped early
+    local fb need free
+    fb=$(frame_bytes "$size" "$pix")
+    need=$(( (frames + slow) * fb / 1048576 + 1 ))
+    free=$(shm_free_mb)
+    if [ "${free:-0}" -lt "$need" ]; then
+        say ""
+        say "-- $name: skipped: needs about $need MB of scratch space in $shm, $free MB are free (leftover files in /dev/shm?)"
+        return
+    fi
     $ff -v error -y -f lavfi -i "testsrc2=s=$size:r=25,format=$pix${noise:+,$noise}" \
         -frames:v "$frames" -f rawvideo "$src" || { say "   $name: source failed"; return; }
     local raw="-f rawvideo -pix_fmt $pix -s $size -i $src"

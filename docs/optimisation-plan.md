@@ -188,9 +188,17 @@ Host and FFmpeg wrapper:
 
 Benchmarking and tooling:
 
-23. [ ] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
+23. [x] `gpu_bench.sh`: check free space in `/dev/shm` first (the 2160p
     4444 noisy case failed on a full `/dev/shm`, again on 2026-12-07 with
-    leftover files there) and clean up between cases.
+    leftover files there) and clean up between cases. A run now deletes
+    the scratch directory a killed run left behind, prints the free space,
+    clears the raw and packet files of an earlier case that stopped early,
+    and skips a case with a message when its source and the packets of its
+    slow frames (about 5.7 GB for the noisy 2160p cases, 4.7 GB for 1080p)
+    do not fit, instead of failing mid-case. Files of other users in
+    `/dev/shm` are reported, not deleted. Tested on the GPU host with
+    `/dev/shm` full (skipped with the sizes) and with a stale 300 MB file
+    in the scratch directory (removed; the case ran).
 24. [~] Report GPU kernel time per frame (an `nsys` pass) next to wall fps,
     so host-bound and GPU-bound cases are told apart in every report.
     Done for the FFmpeg cases of `gpu_bench.sh` (kernels, copies, and the
