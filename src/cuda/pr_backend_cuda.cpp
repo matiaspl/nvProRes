@@ -1149,6 +1149,36 @@ void cuda_host_free(void* ptr)
     if (ptr) cudaFreeHost(ptr);
 }
 
+int cuda_host_register(int device, void* ptr, size_t bytes)
+{
+    int err = 0;
+    if (!select_device(device, &err)) return err;
+    if (cudaSetDevice(device) != cudaSuccess) {
+        cudaGetLastError();
+        return NVPRORES_ERR_CUDA;
+    }
+    // Portable and mapped, as nvprores_host_alloc's memory: pinned_device_ptr
+    // finds it the same way.
+    cudaError_t e =
+        cudaHostRegister(ptr, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (e == cudaSuccess) return NVPRORES_OK;
+    cudaGetLastError();
+    if (e == cudaErrorHostMemoryAlreadyRegistered || e == cudaErrorInvalidValue)
+        return NVPRORES_ERR_INVALID_PARAMETER;
+    if (e == cudaErrorMemoryAllocation) return NVPRORES_ERR_OUT_OF_MEMORY;
+    return NVPRORES_ERR_CUDA;
+}
+
+int cuda_host_unregister(void* ptr)
+{
+    cudaError_t e = cudaHostUnregister(ptr);
+    if (e == cudaSuccess) return NVPRORES_OK;
+    cudaGetLastError();
+    if (e == cudaErrorHostMemoryNotRegistered || e == cudaErrorInvalidValue)
+        return NVPRORES_ERR_INVALID_PARAMETER;
+    return NVPRORES_ERR_CUDA;
+}
+
 int cuda_pointer_device(const void* ptr, int* device)
 {
     cudaPointerAttributes a;

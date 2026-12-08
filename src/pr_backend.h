@@ -89,6 +89,8 @@ int cuda_alloc(int device, size_t bytes, void** ptr);
 void cuda_free(void* ptr);
 int cuda_host_alloc(int device, size_t bytes, void** ptr);
 void cuda_host_free(void* ptr);
+int cuda_host_register(int device, void* ptr, size_t bytes);
+int cuda_host_unregister(void* ptr);
 int cuda_copy(void* dst, const void* src, size_t bytes, int to_device);
 int cuda_pointer_device(const void* ptr, int* device);
 

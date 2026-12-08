@@ -207,6 +207,26 @@ struct PinnedBuffer {
     uint8_t* data() const { return static_cast<uint8_t*>(mem); }
 };
 
+// Ordinary page-aligned host memory, page-locked with nvprores_host_register
+// (whole pages, so two buffers never share one).
+struct RegisteredBuffer {
+    void* mem = nullptr;
+    bool registered = false;
+    ~RegisteredBuffer()
+    {
+        if (registered) nvprores_host_unregister(mem);
+        std::free(mem);
+    }
+    bool init(size_t n)
+    {
+        const size_t page = 4096;
+        mem = std::aligned_alloc(page, (n + page - 1) / page * page);
+        registered = mem && nvprores_host_register(0, mem, n) == 0;
+        return registered;
+    }
+    uint8_t* data() const { return static_cast<uint8_t*>(mem); }
+};
+
 // Range of slice quantisers used in a packet (to show which rate control
 // paths a case exercised).
 void quant_range(const std::vector<uint8_t>& pkt, int* lo, int* hi)
@@ -532,6 +552,33 @@ void run_case(const Case& c, int frames)
                        "pinned encode differs (err %d)", e);
             } else {
                 EXPECT(false, "host alloc failed");
+            }
+            // registered input image and packet, also with a frame in flight
+            if (f == 0) {
+                RegisteredBuffer reg_img, reg_pkt;
+                if (reg_img.init(im.buf.size()) && reg_pkt.init(max_pkt)) {
+                    std::memcpy(reg_img.data(), im.buf.data(), im.buf.size());
+                    NvProResImage ri;
+                    nvprores_image_fill(&ri, c.format, c.w, c.h, reg_img.data(), NVPRORES_MEMORY_HOST);
+                    size_t n = 0;
+                    int e = nvprores_encode(gpu, &ri, reg_pkt.data(), max_pkt, &n);
+                    EXPECT(e == 0 && n == a.size() && std::memcmp(reg_pkt.data(), a.data(), n) == 0,
+                           "registered encode differs (err %d)", e);
+                    NvProResPacket out;
+                    e = nvprores_encode_submit(gpu, &ri, nullptr);
+                    if (e == 0) e = nvprores_encode_retrieve(gpu, 1, &out);
+                    EXPECT(e == 0 && out.size == a.size() && std::memcmp(out.data, a.data(), a.size()) == 0,
+                           "registered submit differs (err %d)", e);
+                    e = nvprores_host_register(0, reg_img.data(), im.buf.size());
+                    EXPECT(e == NVPRORES_ERR_INVALID_PARAMETER, "register twice: err %d", e);
+                    e = nvprores_host_unregister(reg_img.data());
+                    reg_img.registered = false;
+                    EXPECT(e == 0, "unregister: err %d", e);
+                    e = nvprores_host_unregister(reg_img.data());
+                    EXPECT(e == NVPRORES_ERR_INVALID_PARAMETER, "unregister twice: err %d", e);
+                } else {
+                    EXPECT(false, "host register failed");
+                }
             }
             // too small a host buffer
             std::vector<uint8_t> small(64);

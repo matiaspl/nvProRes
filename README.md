@@ -252,6 +252,13 @@ err = nvprores_decode(dec, pkt, size, &out_img);
   memory still works, but costs an extra CPU copy (images to encode and
   decoded images are staged by the CUDA driver; packets to decode by the
   library).
+- `nvprores_host_register` / `nvprores_host_unregister` page-lock memory you
+  already own, such as a pool of frame buffers, without linking cudart.
+  Registering costs about as much as one copy, so it pays for buffers used
+  for many frames. Unregister before the memory is freed: CUDA keeps the
+  old pages locked, and if the address is reused for new memory, transfers
+  from it silently read the old pages. For that reason the FFmpeg encoder
+  does not register FFmpeg's frame buffers, whose lifetime it cannot see.
 
 `nvprores_encode` and `nvprores_decode` are synchronous: the packet or
 picture is complete when they return. To keep several frames in flight, set
