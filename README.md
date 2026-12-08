@@ -106,7 +106,8 @@ Point-in-time measurements, each tied to a commit and a machine:
   staging; host frames through FFmpeg 1080p HQ 274 → 380-420 fps
 - [2026-12-07, RTX 4000 Ada, decoder](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md):
   faster bit reader, frames in flight and the driver's copy for decoding;
-  FFmpeg decode of clean 1080p HQ 1644 → 3478 fps (`prores` SIMD: 1818)
+  FFmpeg decode of clean 1080p HQ 411 → 870 fps (`prores` SIMD: 455; rates
+  corrected on 2026-12-08, see the note in that file)
 - [2026-12-07, RTX 4000 Ada, warp coding](docs/benchmarks/2026-12-07-rtx4000ada-warp-coding.md):
   entropy coding and rate estimation by a warp per slice plane; GPU time
   per 1080p HQ frame 3.04-3.57 → 1.30-1.41 ms, library 1080p HQ encode
@@ -131,19 +132,28 @@ are byte-identical to `prores_ks` in every case. `prores_cuda` runs at its
 defaults: 3 frames in flight for host frames, 8 for CUDA frames
 (`-vf format=<source format>,hwupload`), 3 for decoding.
 
-| Case | Encode: `prores_ks` | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD | CUDA |
+| Case | Encode: `prores_ks` | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode ²: `prores` SIMD | CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1080p HQ, clean | 15.8 | 370 | 715 | 736 | 1818 | 3478 |
-| 1080p HQ, noisy | 1.0 | 374 | 720 | 879 | 334 | 1548 |
-| 1080p Proxy, noisy | 1.1 | 366 | 786 | 814 | 699 | 2264 |
-| 1080i HQ (TFF), noisy | 1.0 | 396 | 711 | 747 | 331 | 1605 |
-| 2160p HQ, clean | 4.1 | 82.4 | 68.6 | 76.3 | 218 | 478 |
-| 2160p HQ, noisy | 0.3 | 71.3 | 75.3 | 74.7 | 40.9 | 166 |
-| 2160p 4444 + alpha, clean | 3.7 | 21.7 | 22.8 | 22.1 | 115 | 186 |
-| 2160p 4444 + alpha, noisy ¹ | 2.4 | 20.6 | 21.5 | 22.9 | 20.2 | 38.6 |
+| 1080p HQ, clean | 15.8 | 370 | 715 | 736 | 455 | 870 |
+| 1080p HQ, noisy | 1.0 | 374 | 720 | 879 | 83.6 | 387 |
+| 1080p Proxy, noisy | 1.1 | 366 | 786 | 814 | 175 | 566 |
+| 1080i HQ (TFF), noisy | 1.0 | 396 | 711 | 747 | 82.8 | 401 |
+| 2160p HQ, clean | 4.1 | 82.4 | 68.6 | 76.3 | 109 | 239 |
+| 2160p HQ, noisy | 0.3 | 71.3 | 75.3 | 74.7 | 20.4 | 83.2 |
+| 2160p 4444 + alpha, clean | 3.7 | 21.7 | 22.8 | 22.1 | 57.2 | 92.9 |
+| 2160p 4444 + alpha, noisy ¹ | 2.4 | 20.6 | 21.5 | 22.9 | 10.1 | 19.3 |
 
 ¹ From the [rerun](docs/benchmarks/2026-12-07-rtx4000ada-decoder.md#noisy-4444--alpha-rerun)
 of that case.
+
+² Corrected on 2026-12-08. The run divided the source's length (480, 120 or
+60 frames) by the time to decode the shorter stream made from it (120, 60 or
+30 frames), so its decode rates were 4x (1080p) or 2x (2160p) too high. These
+are the frames decoded over the recorded times, in runs of 0.1-3 s that
+include the CUDA start-up, which weighs most on the fastest rows; the
+ratios between the two decoders did not change. `tools/gpu_bench.sh` now
+reads the input in a loop and rejects a run whose frame count differs from
+the expected one; these rows have not been measured again.
 
 "Noisy" sources (`noise=alls=8`) send most slices into the overquant search,
 where `prores_ks` drops to 0.3-1.1 fps at HQ and Proxy; CUDA encodes them
@@ -154,10 +164,10 @@ every encode near the "upload alone" column. With
 `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` (`GPU_BENCH_HUGETLB=1`), which lifts
 that cap but slows 1080p uploads, so it is not the default:
 
-| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD | CUDA |
+| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode ²: `prores` SIMD | CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2160p HQ, clean | 177 | 113 | 151 | 158 | 258 | 494 |
-| 2160p HQ, noisy | 186 | 90.9 | 156 | 162 | 42.2 | 183 |
+| 2160p HQ, clean | 177 | 113 | 151 | 158 | 129 | 247 |
+| 2160p HQ, noisy | 186 | 90.9 | 156 | 162 | 21.1 | 91.6 |
 | 2160p 4444 + alpha, clean | 79.8 | 57.7 | 70.7 | 75.0 | 153 | 210 |
 | 2160p 4444 + alpha, noisy ¹ | 77.6 | 46.2 | 58.9 | 70.1 | 22.0 | 42.3 |
 

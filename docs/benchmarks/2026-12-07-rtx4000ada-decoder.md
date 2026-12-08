@@ -1,5 +1,25 @@
 # Benchmark: RTX 4000 Ada, 2026-12-07, decoder (plan items 12, 18, 20, 21)
 
+> **Correction, 2026-12-08.** The FFmpeg decode rates first published here
+> (and in the README) were 4x too high at 1080p and 2x too high at 2160p and
+> 4444. `tools/gpu_bench.sh` made the decoders' input from the first 120, 60
+> or 30 frames (`prores_ks`'s share of the source), but divided the source's
+> 480, 120 or 60 frames by the decode time. The tables below are corrected
+> by that factor, from the wall times in the reports. The raw reports keep
+> the original `fps` on the decode rows, which are wrong; their times are
+> right. This applies to the decode rows of the
+> [default](2026-12-07-rtx4000ada-decoder-report.txt),
+> [huge pages](2026-12-07-rtx4000ada-decoder-hugetlb-report.txt) and
+> [4444 rerun](2026-12-07-rtx4000ada-decoder-4444-report.txt) reports and of
+> the [host frames](2026-12-07-rtx4000ada-host-frames-report.txt) ones, which
+> supplied the "before" column. Encode rows, the library bench and the
+> ratios between decoders are not affected. A corrected `prores` SIMD rate
+> agrees with the [12-06 run](2026-12-06-rtx4000ada.md) (clean 1080p 454.6
+> against 452.8). The runs last 0.1-3 s and include the CUDA start-up, so
+> the CUDA rates are low, most of all at 1080p. The "455 → 552 fps" under
+> item 1 below was measured separately and is not changed. None of these
+> rows has been measured again with the corrected script.
+
 Before this work, `prores_cuda` decoded clean 1080p HQ through FFmpeg at
 roughly the rate of FFmpeg's own SIMD `prores` decoder (plan item 21).
 Same machine and setup as the [host frames note](2026-12-07-rtx4000ada-host-frames.md).
@@ -49,27 +69,28 @@ Fusing entropy decode and IDCT (item 11) was dropped: the IDCT is 0.06 ms.
 
 ## Results
 
-FFmpeg decode, packets to frames, null output, fps:
+FFmpeg decode, packets to frames, null output, fps (corrected, see above;
+the rates first published were 4x these at 1080p and 2x at 2160p):
 
 | Case | `prores` SIMD | `prores_cuda` before | `prores_cuda` now |
 | --- | ---: | ---: | ---: |
-| 1080p HQ, noisy | 334.3 | 935.7 | 1548.4 |
-| 1080p Proxy, noisy | 698.7 | 1500.0 | 2264.2 |
-| 1080i HQ (TFF), noisy | 331.3 | 939.3 | 1605.4 |
-| 1080p HQ, clean | 1818.2 | 1643.8 | 3478.3 |
-| 2160p HQ, noisy | 40.9 | 142.5 | 166.4 |
-| 2160p HQ, clean | 217.8 | 243.9 | 478.1 |
-| 2160p 4444 + alpha, noisy | 20.0 | 33.4 | 37.2 |
-| 2160p 4444 + alpha, clean | 114.5 | 100.5 | 185.8 |
+| 1080p HQ, noisy | 83.6 | 233.9 | 387.1 |
+| 1080p Proxy, noisy | 174.7 | 375.0 | 566.0 |
+| 1080i HQ (TFF), noisy | 82.8 | 234.8 | 401.4 |
+| 1080p HQ, clean | 454.6 | 410.9 | 869.6 |
+| 2160p HQ, noisy | 20.4 | 71.2 | 83.2 |
+| 2160p HQ, clean | 108.9 | 122.0 | 239.1 |
+| 2160p 4444 + alpha, noisy | 10.0 | 16.7 | 18.6 |
+| 2160p 4444 + alpha, clean | 57.2 | 50.2 | 92.9 |
 
 With `GPU_BENCH_HUGETLB=1`:
 
 | Case | `prores` SIMD | `prores_cuda` before | `prores_cuda` now |
 | --- | ---: | ---: | ---: |
-| 2160p HQ, noisy | 42.2 | 143.5 | 183.2 |
-| 2160p HQ, clean | 258.1 | 262.0 | 493.8 |
-| 2160p 4444 + alpha, noisy | 21.8 | 41.7 | 41.0 |
-| 2160p 4444 + alpha, clean | 153.1 | 108.3 | 209.8 |
+| 2160p HQ, noisy | 21.1 | 71.8 | 91.6 |
+| 2160p HQ, clean | 129.1 | 131.0 | 246.9 |
+| 2160p 4444 + alpha, noisy | 10.9 | 20.9 | 20.5 |
+| 2160p 4444 + alpha, clean | 76.5 | 54.1 | 104.9 |
 
 Library bench (noisy sources), decode one at a time; with 3 frames in
 flight:
@@ -89,9 +110,9 @@ flight:
   PCIe transfer of the decoded frames (33-66 MB each) is the limit. Pageable
   output gains more, presumably because the driver's copy of one frame
   overlaps the GPU work of the others.
-- Noisy 2160p 4444 + alpha stays at ~41 fps with huge pages. The GPU decodes
+- Noisy 2160p 4444 + alpha stays at ~21 fps with huge pages. The GPU decodes
   it at 155 fps in the library, so the limit is likely FFmpeg's handling
-  of its 66 MB frames (~2.7 GB/s), not the decoder.
+  of its 66 MB frames (~1.4 GB/s), not the decoder.
 - Each frame in flight costs a full set of decoder buffers on the GPU.
 - Single runs.
 
@@ -102,5 +123,6 @@ in a fresh work directory with a fresh FFmpeg clone:
 [default](2026-12-07-rtx4000ada-decoder-4444-report.txt) and
 [`GPU_BENCH_HUGETLB=1`](2026-12-07-rtx4000ada-decoder-4444-hugetlb-report.txt).
 All checks pass again, and the packets (2.0 GB) are identical to
-`prores_ks` in both. Decode: `prores` SIMD 20.2 / 22.0 fps, `prores_cuda`
-38.6 / 42.3 fps (default / huge pages), in line with the main runs.
+`prores_ks` in both. Decode (corrected, see above): `prores` SIMD 10.1 /
+11.0 fps, `prores_cuda` 19.3 / 21.1 fps (default / huge pages), in line with
+the main runs. (First published as 20.2 / 22.0 and 38.6 / 42.3.)

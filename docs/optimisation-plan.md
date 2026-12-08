@@ -177,9 +177,10 @@ Host and FFmpeg wrapper:
     decoder took 0.98 ms per frame and the IDCT 0.06 ms; one thread per
     slice plane leaves most of the GPU idle, so the decoder was
     latency-bound, not transfer-bound. Items 12, 18 and 20 for the decoder
-    followed. Through FFmpeg, clean 1080p HQ decodes at 3478 fps against
-    1644 before and 1818 for `prores` with SIMD
-    ([decoder benchmark](benchmarks/2026-12-07-rtx4000ada-decoder.md)).
+    followed. Through FFmpeg, clean 1080p HQ decodes at 870 fps against
+    411 before and 455 for `prores` with SIMD (rates corrected on
+    2026-12-08; the first run divided by too many frames, see the
+    [decoder benchmark](benchmarks/2026-12-07-rtx4000ada-decoder.md)).
 22. [~] **4444 + alpha at 2160p**: not GPU-bound. The library encodes it at
     137 fps (pageable) to 251 fps (page-locked) with 3 frames in flight.
     Through FFmpeg, clean 4444 + alpha from CUDA frames runs at FFmpeg's own
