@@ -229,6 +229,14 @@ Benchmarking and tooling:
     (yuv422p10), but cuts 1080p hwupload from ~660 to ~245 fps, so
     `gpu_bench.sh` applies it only with `GPU_BENCH_HUGETLB=1`. The real fix
     is in FFmpeg (a buffer pool in the rawvideo demuxer), not here.
+    Why 1080p loses (2026-12-13,
+    [benchmark](benchmarks/2026-12-13-rtx4000ada-main.md)): with
+    `hugetlb=1`, 1080p `hwupload` takes 1,329 page faults per frame against
+    9, exactly as with `mmap_threshold` set (which turns off glibc's
+    self-adjusting thresholds), so freed frame memory goes back to the
+    kernel each frame. A large `trim_threshold` with `mmap_threshold`
+    restores 1080p but does not help 2160p, and with `hugetlb=1` it is
+    worse at both, so no glibc setting suits both sizes.
 31. [x] **Zero-copy encoded packets.** `nvprores_encode_retrieve_buffer`
     hands the caller the page-locked buffer the GPU wrote (with
     `NVPRORES_PACKET_PADDING` zero bytes after it) until
