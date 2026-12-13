@@ -284,6 +284,90 @@ Benchmarking and tooling:
     Open: chunks run their entropy decoders one after the other, and
     overlapping them (two buffers) might recover the 1-2% clean 2160p lost.
 
+## 4K encode and decode performance plan
+
+Target sustained 3840×2160 throughput on the RTX 4000 Ada while preserving
+encoded packet bytes and decoded pixels.
+
+1. **Establish matched baselines.** Use identical clean and noisy clips for
+   4:2:2 HQ and 4444 + alpha. Measure decode to host, encode from host,
+   encode from existing CUDA frames, and end-to-end transcode with one and
+   three frames in flight. Separate startup from steady state. Record median
+   fps and spread across repeated runs, frame latency, kernel time, and
+   host↔device bytes per frame. Measure raw-frame pass-through for host input.
+2. **Expose CUDA output in the FFmpeg decoder.** Negotiate `AV_PIX_FMT_CUDA`
+   for supported layouts, allocate from an FFmpeg hardware-frame pool, and
+   pass device planes and pitches to `nvprores_decode_submit`. Retain each
+   frame until retrieval. Feed the output directly to the CUDA encoder and
+   trace the transcode to verify zero raw-frame downloads and re-uploads.
+   In a separate correctness run, download and compare all planes, including
+   alpha. The first milestone is an A/B transcode of identical noisy 4K
+   4444 + alpha packets, reporting throughput and latency for both paths.
+3. **Measure reusable host buffers.** For decode to RAM, test an FFmpeg
+   page-locked output pool. For encode from RAM, compare rawvideo input with
+   a producer that reuses buffers. Test Linux huge pages separately. Measure
+   throughput, startup cost, and peak page-locked memory. The [library
+   baseline](benchmarks/2026-12-08-rtx4000ada-decoder-latency-report.txt)
+   with three frames in flight improved from 421 to 490 fps for HQ decode
+   and from 169 to 214 fps for 4444 + alpha with page-locked memory.
+4. **Reduce quantizer estimation work.** Evaluate several candidate
+   quantizers in one pass over the coefficients. Profile `k_est_work` and
+   end-to-end encode from device frames on noisy and synthetic 4K HQ, then
+   check clean HQ and 4444 + alpha for regressions. Require byte-identical
+   packets and a repeatable throughput improvement. The [kernel
+   baseline](benchmarks/2026-12-07-rtx4000ada-oq-skip.md) is 0.53 ms/frame
+   on noisy HQ and 1.32 ms/frame on synthetic HQ.
+
+For transcode, start with steps 1 and 2. For a standalone encoder that
+already receives CUDA frames, run step 4 immediately after step 1.
+
+Status 2026-12-13 ([benchmark](benchmarks/2026-12-13-rtx4000ada-4k.md)):
+
+- Step 1: done in that note (library and FFmpeg, base against new, one
+  build each); still open: frame latency and host↔device bytes per frame.
+- Step 2: done. The FFmpeg decoder outputs CUDA frames (`-hwaccel cuda`,
+  primary context; host frames with a warning otherwise). Decode to CUDA
+  frames is 1.9-2.2x host frames at 2160p HQ, and 2160p HQ transcodes on
+  the GPU at 160-250 fps (142-181 through host frames). The 4444 + alpha
+  milestone cannot be met as written. The decoder gives 12-bit frames, as
+  `prores` does, and FFmpeg's 12 → 10-bit conversion before `prores_ks`
+  dithers, so a GPU path for it would not match `prores_ks`.
+- Step 3: not started.
+- Step 4: partly done (items 8 and 9 below,
+  [benchmark](benchmarks/2026-12-13-rtx4000ada-rate-bounds.md)). GPU-only
+  2160p HQ transcode 176 → 185 fps noisy, 291 → 307 clean. Noisy 2160p
+  still spends 2.8 of the encoder's 4.4 ms in estimates that cannot be
+  skipped.
+
+Also done:
+
+5. [x] **Plane copies instead of conversion kernels.** 10-bit planar input
+   goes straight into the encoder's planes (host or device). Planar output at
+   the decode precision is copied straight from the decoder's planes, with no
+   `k_unpack` / `k_pack` and no staging image. Library 2160p HQ encode with 3
+   in flight 286-317 → 324-343 fps; 1080p level or faster.
+   `NVPRORES_CUDA_DIRECT=0` turns it off.
+6. [x] **Decoder chunks on two lanes** (item 34's open point). Two streams
+   forked inside the graph, each with a buffer of half the chunk budget.
+   Decode to CUDA frames: clean 2160p +10%, noisy +1-8%, 4444 +3-6%. Whole
+   frames are unchanged. Clearing the coefficients in the IDCT instead of
+   the memsets made it 43% slower and was dropped.
+   `NVPRORES_CUDA_DECODE_LANES=1` turns it off.
+7. [-] **Encoder L2 with frames in flight**: no problem. From 1 to 8 frames
+   in flight the estimators gain 4-27%, the cost of sharing the GPU, not
+   the decoder's 8x.
+8. [x] **Level-aware overquant bound.** Each nonzero AC coefficient is
+   charged the shortest codeword of its level (over every level codebook)
+   instead of 1 bit, still from `k_oq_hist`'s one pass. `k_est_work` on
+   clean 2160p HQ 0.82 → 0.60 ms, clean 1080p 0.33 → 0.26 ms.
+9. [x] **Window in the first overquant pass.** On a list long enough for
+   the per-thread form, a slice's first 8 listed quantisers are estimated
+   first. The rest follow per warp, skipping above the fits found. Noisy
+   2160p HQ `k_est_work` 2.04 → 1.72 ms. `NVPRORES_CUDA_OQ_WINDOW=0`
+   turns it off. Tried and dropped: skipping all-zero coefficient groups,
+   a branch-free coefficient step (+45%), fixed pass splits, and combined
+   histogram atomics.
+
 ## Suggested order
 
 1. Done: items 18-20 on the encoder (2026-12-06); CUDA frames at FFmpeg's
@@ -298,7 +382,8 @@ Benchmarking and tooling:
    [benchmark](benchmarks/2026-12-07-rtx4000ada-oq-skip.md)). What remains
    is estimates that cannot be skipped. A cheaper estimate (a tighter
    bound, or several quantisers per coefficient walk) would be the next
-   step.
+   step. Tighter bound done 2026-12-13 (4K section, items 8 and 9); a
+   bound on run codes is what remains of it.
 3. Done: decoder profile, items 12 and 21, 18 and 20 for the decoder
    (2026-12-07); item 11 dropped.
 4. Tooling items 23-25 in between; they are small.

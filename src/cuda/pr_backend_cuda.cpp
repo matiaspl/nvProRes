@@ -6,15 +6,18 @@
  * Per frame, the host waits for the GPU once (plus once more in the rare
  * case where the device packet buffer has to grow):
  *
- *   encode  [upload] unpack | graph: fdct .. rate control .. layout .. encode
+ *   encode  [upload] unpack, or a plane copy for 10-bit planar images
+ *           | graph: fdct .. rate control .. layout .. encode
  *           | copy-out of the frame (its size is read on the device) | sync
  *
  * The encoder keeps up to queue_depth frames in flight (submit/retrieve):
  * each frame slot has its own stream, graph and buffers, so the host copy
  * of one frame overlaps the GPU work of the others. The synchronous
  * encode() uses slot 0.
- *   decode  packet upload | graph: clear, tables, entropy, idct, alpha
- *           [, pack] | [pack] | download | sync
+ *   decode  packet upload | graph: tables, clear, entropy, idct (per chunk;
+ *           a large frame's chunks on two lanes), alpha [, pack] | [pack]
+ *           | download (of the planes, for planar images at the decode
+ *           precision) | sync
  *
  * The library's streams are non-blocking. Device images are waited for on
  * the GPU: work queued on the legacy default stream, or on the stream given
@@ -312,6 +315,35 @@ bool image_pinned(const ImageDesc& img)
     for (int i = 0; i < planes; i++)
         if (!pinned_device_ptr(img.data[i])) return false;
     return true;
+}
+
+// 10-bit planar images (and 12-bit ones decoded at 12 bits) hold exactly
+// the samples of the codec's internal planes: unpack_unit and pack_unit
+// only copy them. Such images go between the caller and the planes by
+// cudaMemcpy2DAsync, without a staging image or a conversion kernel (at
+// 2160p 4:2:2 that is 33 MB less to stage and 66 MB less device traffic
+// per frame). NVPRORES_CUDA_DIRECT=0 converts them like other formats.
+bool direct_enabled()
+{
+    const char* e = std::getenv("NVPRORES_CUDA_DIRECT");
+    return !(e && e[0] == '0');
+}
+
+// Copies the first n planes between img and pl (to_planes: img -> pl).
+int copy_planes(const Planes16& pl, const ImageDesc& img, int n, bool to_planes,
+                cudaMemcpyKind kind, cudaStream_t s)
+{
+    for (int i = 0; i < n; i++) {
+        const size_t row = (size_t)plane_row_bytes(img.format, img.width, i);
+        const size_t pitch = (size_t)pl.stride[i] * sizeof(uint16_t);
+        if (to_planes)
+            CK(cudaMemcpy2DAsync(pl.p[i], pitch, img.data[i], (size_t)img.linesize[i], row,
+                                 (size_t)img.height, kind, s));
+        else
+            CK(cudaMemcpy2DAsync(img.data[i], (size_t)img.linesize[i], pl.p[i], pitch, row,
+                                 (size_t)img.height, kind, s));
+    }
+    return NVPRORES_OK;
 }
 
 // Packets are copied in this many chunks so the CPU copy into page-locked
@@ -681,7 +713,7 @@ private:
         bool ok = S.est.ensure_zeroed(ns * sizeof(SliceEst), s) &&
                   S.qest.ensure(ns * 3 * gpu::QEST_SLOTS * 2 * sizeof(int)) &&
                   S.work.ensure(ns * (gpu::QEST_SLOTS + gpu::OQ_COARSE_MAX) * sizeof(int)) &&
-                  S.work_count.ensure(8 * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
+                  S.work_count.ensure(4 * gpu::OQ_LISTS * sizeof(int)) && S.qall.ensure(ns * sizeof(int)) &&
                   S.alpha_est.ensure(ns * sizeof(int)) &&
                   S.oq_acc.ensure(ns * gpu::QEST_SLOTS * sizeof(unsigned)) &&
                   S.oq_fit.ensure(ns * sizeof(int)) &&
@@ -750,6 +782,15 @@ private:
             CK(cudaEventRecord(S.input, input_stream_ ? input_stream_ : cudaStreamLegacy));
             CK(cudaStreamWaitEvent(s, S.input, 0));
         }
+        if (direct_ && fmt_planar(img.format) && fmt_planar_bits(img.format) == 10) {
+            // Alpha only when coded (an unused alpha plane is ignored, as
+            // unpack_unit does). The planes stay the slot's own: a regrown
+            // packet buffer codes the frame again from them in retrieve.
+            const int n = cfg_.g.alpha_bits ? 4 : 3;
+            TRY(copy_planes(S.params.planes, img, n, true,
+                            img_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s));
+            return NVPRORES_OK;
+        }
         ImageDesc src = img;
         if (!img_device) {
             if (!S.staging.ensure(img.format, img.width, img.height)) return NVPRORES_ERR_OUT_OF_MEMORY;
@@ -800,6 +841,7 @@ private:
     int sms_ = 0;
     int est_work_blocks_ = 1;   // gpu::est_work_blocks_per_sm()
     int sm_threads_ = 0;
+    const bool direct_ = direct_enabled();
     // From this many threads of per-thread estimates on, the GPU is full
     // enough that they beat a warp per estimate (gpu::EncParams).
     long long serial_threads() const
@@ -908,7 +950,9 @@ private:
     // previous frame.
     struct Slot {
         Stream stream;
+        Stream lane;   // the second chunk lane (overlapped chunks)
         cudaEvent_t done = nullptr;
+        cudaEvent_t fork = nullptr, join = nullptr;
         DevBuf tables, errors, packet, slices, qscale, status;
         DevBuf coeff[3], planes[4];
         PinnedBuf tables_host, errors_host, slices_host, packet_host;
@@ -917,9 +961,13 @@ private:
         GraphCache graph;
         ImageDesc out;      // the queued frame's output
         bool staged = false;   // out is pageable: complete() copies it
+        bool direct = false;   // out is copied from the planes (direct_enabled)
+        Planes16 planes16 {};
         ~Slot()
         {
             if (done) cudaEventDestroy(done);
+            if (fork) cudaEventDestroy(fork);
+            if (join) cudaEventDestroy(join);
         }
     };
 
@@ -936,7 +984,10 @@ private:
     int init_slot(Slot& S)
     {
         TRY(S.stream.create());
+        TRY(S.lane.create());
         CK(cudaEventCreateWithFlags(&S.done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&S.fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&S.join, cudaEventDisableTiming));
         if (!S.tables.ensure(gpu::TAB_BYTES) || !S.errors.ensure(sizeof(int)) ||
             !S.tables_host.ensure(gpu::TAB_BYTES) || !S.errors_host.ensure(sizeof(int)))
             return NVPRORES_ERR_OUT_OF_MEMORY;
@@ -980,10 +1031,19 @@ private:
         size_t slice_bytes = 0;
         for (int p = 0; p < 3; p++) slice_bytes += (((size_t)1 << coeff_shift[p]) * 64) * sizeof(int16_t);
         const size_t chunk = ns ? chunk_slices(ns, slice_bytes, depth) : 0;
+        // A frame in several chunks runs them on two lanes, each with its
+        // own buffer: one lane's entropy decoder (latency-bound, most of
+        // the GPU idle) overlaps the other's memset, entropy decoder and
+        // IDCT. A whole frame keeps one lane. (Clearing the coefficients in
+        // the IDCT, after reading them, instead of the memsets was tried:
+        // 2160p HQ with 3 frames in flight 568 -> 324 fps.)
+        const int lanes = chunk < ns ? lanes_ : 1;
         for (int p = 0; ok && p < 3; p++)
-            ok = S.coeff[p].ensure(chunk * MAX_SLICE_BLOCKS * 64 * sizeof(int16_t));
+            ok = S.coeff[p].ensure((size_t)lanes * chunk * MAX_SLICE_BLOCKS * 64 * sizeof(int16_t));
         if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
-        if (!out_device && !S.staging.ensure(out.format, out.width, out.height))
+        const bool direct = direct_ && fmt_planar(out.format) && fmt_planar_bits(out.format) == prec &&
+                            (alpha || !fmt_alpha(out.format));
+        if (!out_device && !direct && !S.staging.ensure(out.format, out.width, out.height))
             return NVPRORES_ERR_OUT_OF_MEMORY;
 
         // The slot's previous frame has completed, so its page-locked tables
@@ -1027,8 +1087,9 @@ private:
         // device output pointer changes from call to call, so it is packed
         // outside.
         Key key;
-        key.add(P).add(chunk).add(out_device).add(S.slices_host.as<void>()).add(S.tables_host.as<void>());
-        if (!out_device) key.add(S.staging.desc());
+        key.add(P).add(chunk).add(lanes).add(out_device).add(direct);
+        key.add(S.slices_host.as<void>()).add(S.tables_host.as<void>());
+        if (!out_device && !direct) key.add(S.staging.desc());
         TRY(S.graph.run(s, key, [&] {
             CK(cudaMemsetAsync(P.errors, 0, sizeof(int), s));
             if (ns)
@@ -1036,32 +1097,64 @@ private:
                                    ns * sizeof(DecSlice), cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(S.tables.as<void>(), S.tables_host.as<void>(), gpu::TAB_BYTES,
                                cudaMemcpyHostToDevice, s));
-            for (size_t first = 0; first < ns; first += chunk) {
+            cudaStream_t ls[2] = { s, S.lane.get() };
+            if (lanes > 1) {   // the second lane joins the capture here
+                CK(cudaEventRecord(S.fork, s));
+                CK(cudaStreamWaitEvent(ls[1], S.fork, 0));
+            }
+            size_t k = 0;
+            for (size_t first = 0; first < ns; first += chunk, k++) {
+                const int l = (int)(k % (size_t)lanes);
+                cudaStream_t ln = ls[l];
                 gpu::DecParams C = P;
                 C.first_slice = (int)first;
                 C.slice_count = (int)std::min(chunk, ns - first);
+                for (int p = 0; p < 3; p++)
+                    C.coeff[p] += ((size_t)l * chunk << coeff_shift[p]) * 64;
                 // The entropy decoder only writes non-zero coefficients.
                 for (int p = 0; p < 3; p++)
                     CK(cudaMemsetAsync(C.coeff[p], 0,
-                                       ((size_t)C.slice_count << coeff_shift[p]) * 64 * sizeof(int16_t), s));
-                gpu::launch_decode_entropy(C, s);
-                gpu::launch_decode_idct(C, s);
+                                       ((size_t)C.slice_count << coeff_shift[p]) * 64 * sizeof(int16_t), ln));
+                gpu::launch_decode_entropy(C, ln);
+                gpu::launch_decode_idct(C, ln);
+            }
+            if (lanes > 1) {
+                CK(cudaEventRecord(S.join, ls[1]));
+                CK(cudaStreamWaitEvent(s, S.join, 0));
             }
             if (ns && alpha) gpu::launch_decode_alpha(P, s);
-            if (!out_device) gpu::launch_pack(P.planes, prec, alpha, S.staging.desc(), s);
+            if (!out_device && !direct) gpu::launch_pack(P.planes, prec, alpha, S.staging.desc(), s);
             return NVPRORES_OK;
         }));
-        if (out_device) gpu::launch_pack(P.planes, prec, alpha, out, s);
+        if (out_device) {
+            if (direct)
+                TRY(copy_planes(P.planes, out, format_info(out.format).planes, false,
+                                cudaMemcpyDeviceToDevice, s));
+            else
+                gpu::launch_pack(P.planes, prec, alpha, out, s);
+        }
         CK(cudaGetLastError());
         CK(cudaMemcpyAsync(S.errors_host.as<void>(), P.errors, sizeof(int), cudaMemcpyDeviceToHost, s));
         // A page-locked output is copied as part of the frame; a pageable
         // one by complete(), since the driver's copy to pageable memory
         // blocks the calling thread until the frame is done.
         S.out = out;
+        S.direct = direct;
+        S.planes16 = P.planes;
         S.staged = !out_device && !image_pinned(out);
-        if (!out_device && !S.staged) TRY(S.staging.download(out, s));
+        if (!out_device && !S.staged) TRY(download(S, s));
         CK(cudaEventRecord(S.done, s));
         return NVPRORES_OK;
+    }
+
+    // The decoded frame to the slot's host output: from the planes or
+    // from the packed staging image.
+    int download(Slot& S, cudaStream_t s)
+    {
+        if (S.direct)
+            return copy_planes(S.planes16, S.out, format_info(S.out.format).planes, false,
+                               cudaMemcpyDeviceToHost, s);
+        return S.staging.download(S.out, s);
     }
 
     // Waits for the slot's frame and copies it to a pageable output.
@@ -1070,7 +1163,7 @@ private:
         CK(cudaEventSynchronize(S.done));
         if (S.staged) {
             S.staged = false;
-            TRY(S.staging.download(S.out, S.stream.get()));
+            TRY(download(S, S.stream.get()));
             CK(cudaStreamSynchronize(S.stream.get()));
         }
         return *S.errors_host.as<int>() ? NVPRORES_ERR_SLICE_ERRORS : NVPRORES_OK;
@@ -1086,7 +1179,10 @@ private:
     // not all in this phase at once), and one buffer of the chunk's size
     // serves all its chunks. More chunks cost a serial entropy decode
     // each: 2160p took 3% more time in four than in two.
-    // NVPRORES_CUDA_DECODE_CHUNK_SLICES sets the chunk size (0: whole frame).
+    // A frame in chunks runs on two lanes (lanes_), each with a buffer of
+    // half the size, so the cache holds the same amount.
+    // NVPRORES_CUDA_DECODE_CHUNK_SLICES sets the chunk size (0: whole frame),
+    // the size of each lane's buffer.
     size_t chunk_slices(size_t ns, size_t bytes_per_slice, int depth) const
     {
         if (const char* e = std::getenv("NVPRORES_CUDA_DECODE_CHUNK_SLICES")) {
@@ -1098,12 +1194,23 @@ private:
         const size_t chunks = (ns * bytes_per_slice + budget - 1) / budget;
         if (chunks <= 1) return ns;
         size_t n = (ns + chunks - 1) / chunks;
+        n = (n + (size_t)lanes_ - 1) / (size_t)lanes_;
         n = std::max<size_t>((n + 127) & ~(size_t)127, 256);   // whole thread blocks
         return std::min(n, ns);
     }
 
+    // Chunk lanes: NVPRORES_CUDA_DECODE_LANES=1 runs the chunks one after
+    // the other, as before the lanes.
+    static int decode_lanes()
+    {
+        const char* e = std::getenv("NVPRORES_CUDA_DECODE_LANES");
+        return e && std::atoi(e) == 1 ? 1 : 2;
+    }
+
     int device_;
     size_t l2_bytes_ = 0;
+    const int lanes_ = decode_lanes();
+    const bool direct_ = direct_enabled();
     std::vector<std::unique_ptr<Slot>> slots_;
     int last_slot_error_ = NVPRORES_OK;
     std::deque<int> queue_;   // queued slots, oldest first

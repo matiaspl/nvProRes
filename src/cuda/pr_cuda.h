@@ -38,6 +38,9 @@ enum { QEST_SLOTS = 128 };
 enum { OQ_COARSE = 8, OQ_COARSE_MAX = QEST_SLOTS / OQ_COARSE };
 // Entries per (slice, plane) of EncParams::nzc: q = 0 .. NZ_ALWAYS.
 enum { NZC_Q = NZ_ALWAYS + 1 };
+// Work lists of the overquant search (each has its counters): two per
+// pass (k_oq_bound's window), two passes.
+enum { OQ_LISTS = 4 };
 static_assert(TRELLIS_WIDTH - 1 <= QEST_SLOTS && OVERQUANT_PASS <= QEST_SLOTS, "QEST_SLOTS");
 
 struct EncParams {
@@ -50,7 +53,7 @@ struct EncParams {
     int* qest;               // QEST_SLOTS x 2 ints per (slice, plane)
     int* work;               // overquant work list: si * QEST_SLOTS + j per item;
                              // coarse items first, the rest from ns * OQ_COARSE_MAX
-    int* work_count;         // per pass L: [4L] coarse items, [4L + 1] the rest,
+    int* work_count;         // per list L < OQ_LISTS: [4L] coarse items, [4L + 1] the rest,
                              // [4L + 2] the next k_est_work task
     int work_blocks;         // k_est_work blocks per plane: as many as the device
                              // runs at once
@@ -59,8 +62,8 @@ struct EncParams {
     int* qall;               // per slice: no quantiser of the current pass can fit
     unsigned* oq_acc;        // per (slice, slot): planes estimated and their bits
     int* oq_fit;             // per slice: lowest slot of the pass known to fit
-    uint16_t* nzc;           // per (slice, plane): NZC_Q counts, [q] = AC coefficients
-                             // still nonzero at q (k_oq_hist)
+    uint16_t* nzc;           // per (slice, plane): NZC_Q entries, [q] = lower bound on
+                             // the AC bits at q (ac_bound_counts, k_oq_hist)
     int* alpha_est;
     TrellisNode* nodes;
     int* slot;

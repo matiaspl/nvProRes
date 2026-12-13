@@ -65,6 +65,7 @@ for every test:
 | CUDA kernels on real hardware | verified on an RTX 4000 Ada (sm_89), see below |
 | Encoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`, CUDA frames incl. 4444 + alpha) | done, verified on an RTX 4000 Ada |
 | Decoder frames in flight (submit/retrieve, FFmpeg `-frames_in_flight`) | done, verified on an RTX 4000 Ada |
+| FFmpeg decoder output as CUDA frames (`-hwaccel cuda`), GPU-only transcode | done, verified on an RTX 4000 Ada |
 
 ### What has been verified, and how
 
@@ -139,6 +140,16 @@ Point-in-time measurements, each tied to a commit and a machine:
   entropy decode of a noisy 1080p HQ frame 714 → 410 µs, and 2160p frames
   decoded in chunks that fit the L2 cache; FFmpeg decode 1080p noisy
   731 → 907 fps, noisy 2160p HQ 100 → 195 fps, no case GPU-bound any more
+- [2026-12-13, RTX 4000 Ada, 4K](docs/benchmarks/2026-12-13-rtx4000ada-4k.md):
+  10-bit planar frames copied to and from the codec's planes without
+  conversion kernels, a large frame's decoder chunks on two lanes, and the
+  FFmpeg decoder's CUDA-frame output; library 2160p HQ encode 3 in flight
+  286-317 → 311-343 fps, FFmpeg decode to CUDA frames about 2x host frames,
+  GPU-only 2160p HQ transcode 159-250 fps; 1080p unchanged or faster
+- [2026-12-13, RTX 4000 Ada, overquant search](docs/benchmarks/2026-12-13-rtx4000ada-rate-bounds.md):
+  a level-aware lower bound and a window in the first overquant pass;
+  GPU-only 2160p HQ transcode 176 → 185 fps noisy, 291 → 307 fps clean,
+  library 1080p encode 3 in flight 1061 → 1176-1188 fps; packets unchanged
 
 Latest results: the [long runs](docs/benchmarks/2026-12-07-rtx4000ada-long-runs.md)
 from `47cb5fa`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -407,6 +418,24 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu \
          -i alpha.mov -vf format=yuva444p10le,hwupload -c:v prores_cuda -profile:v 4444 out.mov
   ```
+- The decoder can leave frames on the GPU as CUDA frames, for a pipeline
+  that goes on there (the encoder, CUDA filters). The device must be the
+  primary context, as for the encoder; without `primary_ctx=1` the decoder
+  warns and outputs host frames. The software format is the one host frames
+  would have (yuv422p10, or yuv(a)444p12 for 4444). From host frames, the
+  frame's copy to FFmpeg's buffer sets the pace at 2160p; CUDA frames skip
+  it: clean 2160p HQ decode 311 → 682 fps, noisy 263 → 502, 1080p 946 → 1972
+  (RTX 4000 Ada). A 4:2:2 transcode can then stay on the GPU, at the GPU's own
+  pace (2160p HQ: 159-250 fps against 142-181 through host frames).
+  4444 cannot yet: the decoder gives 12-bit frames as `prores` does, and the
+  encoder takes 10-bit CUDA frames only (FFmpeg's 12 → 10-bit conversion
+  dithers, which the GPU does not reproduce).
+
+  ```sh
+  ffmpeg -init_hw_device cuda=cu:0,primary_ctx=1 -hwaccel cuda -hwaccel_device cu \
+         -hwaccel_output_format cuda -c:v prores_cuda -i in.mov \
+         -c:v prores_cuda -profile:v hq out.mov
+  ```
 - The encoder accepts the pixel formats `prores_ks` accepts: yuv422p10,
   yuv444p10 and yuva444p10. FFmpeg therefore converts any other source the
   same way for both encoders. The C API takes 12-bit, P210/P216, V210 and
@@ -419,7 +448,7 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
 ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
-On FFmpeg 9.1, `test_wrapper.sh` passes all 19 cases (2026-12-06, RTX 4000
+On FFmpeg 9.1, `test_wrapper.sh` passes all 26 cases (2026-12-13, RTX 4000
 Ada), on both backends where they apply:
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
@@ -429,6 +458,10 @@ Ada), on both backends where they apply:
 - CUDA frames: yuv422p10 at the default and one frame in flight, p210
   4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
   alpha (cuda backend)
+- decoding to CUDA frames: 4:2:2 progressive and interlaced, 4444 with and
+  without alpha, one frame in flight, a GPU-only 4:2:2 transcode (packets as
+  `prores_ks`'s from FFmpeg's own decode), and the host-frame fallback
+  without the primary context
 
 `apply.sh` also applies to FFmpeg master (December 2026).
 
