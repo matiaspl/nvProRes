@@ -578,16 +578,30 @@ void test_coder_paths()
                 bound_bad += bound_plane(cs, bps, scan, mat, q) > est[q];
                 cases++;
             }
-            // nonzero_upto: one pass gives count_nonzero_ac at every q
+            // nonzero_upto: one pass gives count_nonzero_ac at every q, and
+            // the GPU's bound from those counts (ac_bound_counts)
             {
-                int hist[NZ_ALWAYS + 1] = { 0 };
+                int hist[NZ_ALWAYS + 1] = { 0 }, z = 0;
                 for (int i = 1; i < 64; i++)
-                    for (int b = 0; b < bps; b++)
+                    for (int b = 0; b < bps; b++) {
                         hist[nonzero_upto(cs.at(b, scan[i]), mat[scan[i]])]++;
-                int above = 0;
+                        z += mat[scan[i]] == 0;
+                    }
+                int above[NZ_ALWAYS + 2] = { 0 };
                 for (int q = NZ_ALWAYS; q >= 1; q--) {
-                    above += hist[q];
-                    if (q <= 128) nz_bad += above != count_nonzero_ac(cs, bps, scan, mat, q);
+                    above[q] = above[q + 1] + hist[q];
+                    if (q <= 128) nz_bad += above[q] != count_nonzero_ac(cs, bps, scan, mat, q);
+                }
+                struct Above {
+                    const int* a;
+                    int operator()(int b) const { return a[b]; }
+                } ab{ above };
+                for (int q = 1; q <= 128; q++) {
+                    int dummy = 0;
+                    const int acb = ac_bound_counts(ab, z, q);
+                    const int dc = estimate_dcs(&dummy, cs, bps, qm_at(mat, 0, q));
+                    bound_bad += acb > ac_bound_bits(cs, bps, scan, mat, q) ||
+                                 ((dc + acb + 7) & ~7) > est[q];
                 }
             }
             for (int q = 1; q <= 128; q++) {
@@ -596,6 +610,13 @@ void test_coder_paths()
             }
         }
     }
+    int lev_bad = 0;
+    for (int level = 1; level < 65536; level++) {
+        int m = 1 << 30;
+        for (int i = 0; i < 12; i++) m = pr_min(m, estimate_vlc(lev_to_cb(i), level - 1));
+        lev_bad += level_bits_min(level) != m;
+    }
+    CHECK(lev_bad == 0, "level_bits_min vs the level codebooks: %d differ", lev_bad);
     CHECK(layout_bad == 0, "block-major vs scan-major coder: %d of %d differ", layout_bad, cases);
     CHECK(bound_bad == 0, "bound_plane over the estimate: %d of %d", bound_bad, cases);
     CHECK(upto_bad == 0, "bound_plane_upto over an estimate: %d", upto_bad);

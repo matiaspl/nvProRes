@@ -12,12 +12,28 @@
  * submit/retrieve API), so frames come out that many packets behind the
  * input. The entropy decoder runs one GPU thread per slice plane, which
  * leaves most of the GPU idle for one frame; several frames fill it.
+ *
+ * Frames can stay on the GPU as CUDA frames (AV_PIX_FMT_CUDA, with the
+ * software format above), for a pipeline that goes on there (prores_cuda's
+ * encoder, CUDA filters). The CUDA device must be the primary context, as
+ * for the encoder's CUDA frames:
+ *   -init_hw_device cuda=cu:0,primary_ctx=1 -hwaccel cuda -hwaccel_device cu
+ *   -hwaccel_output_format cuda -c:v prores_cuda -i in.mov
+ * Without primary_ctx=1 the decoder warns and outputs host frames.
  */
+#include "config.h"
+
+#include "libavutil/hwcontext.h"
 #include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
+#if CONFIG_CUDA
+#include "libavutil/hwcontext_cuda_internal.h"   /* the device's flags, as nvdec.c */
+#endif
 
 #include "avcodec.h"
 #include "codec_internal.h"
 #include "decode.h"
+#include "hwconfig.h"
 
 #include <nvprores.h>
 #include <string.h>
@@ -30,6 +46,10 @@ typedef struct NvProResDecContext {
     int depth;
     NvProResDecoder* dec;
     int precision;
+    int cuda;                     /* CUDA frames may be offered (primary context) */
+    enum AVPixelFormat sw_fmt;    /* the format negotiated last, and its size */
+    int width, height;
+    int memory;                   /* NVPRORES_MEMORY_DEVICE for CUDA frames */
     /* frames in flight, oldest at head: the output frame and its packet,
      * both kept until the frame is retrieved */
     struct {
@@ -39,11 +59,112 @@ typedef struct NvProResDecContext {
     int head, count, eof;
 } NvProResDecContext;
 
+#if CONFIG_CUDA
+/* Whether the caller's CUDA device (-hwaccel cuda) can take the decoded
+ * frames: the library works in the device's primary context. Picks that
+ * device and the CUDA backend. */
+static int cuda_device_usable(AVCodecContext* avctx)
+{
+    NvProResDecContext* s = avctx->priv_data;
+    AVHWDeviceContext* dc;
+    AVCUDADeviceContext* hw;
+
+    if (avctx->hw_frames_ctx)
+        dc = ((AVHWFramesContext*)avctx->hw_frames_ctx->data)->device_ctx;
+    else if (avctx->hw_device_ctx)
+        dc = (AVHWDeviceContext*)avctx->hw_device_ctx->data;
+    else
+        return 0;
+    if (dc->type != AV_HWDEVICE_TYPE_CUDA) return 0;
+    hw = dc->hwctx;
+    if (!hw->internal || !(hw->internal->flags & AV_CUDA_USE_PRIMARY_CONTEXT)) {
+        av_log(avctx, AV_LOG_WARNING, "CUDA frames need the primary context "
+               "(-init_hw_device cuda=cu:0,primary_ctx=1 -hwaccel_device cu): "
+               "decoding to host frames\n");
+        return 0;
+    }
+    if (s->backend == NVPRORES_BACKEND_CPU) return 0;
+    s->device = (int)hw->internal->cuda_device;
+    s->backend = NVPRORES_BACKEND_CUDA;
+    return 1;
+}
+
+/* CUDA frames of sw at the current size, from the caller's frames context
+ * if it matches, else from one made on its device. */
+static int setup_cuda_frames(AVCodecContext* avctx, enum AVPixelFormat sw)
+{
+    AVBufferRef* ref;
+    AVHWFramesContext* fc;
+    int ret;
+
+    if (avctx->hw_frames_ctx) {
+        fc = (AVHWFramesContext*)avctx->hw_frames_ctx->data;
+        if (fc->format == AV_PIX_FMT_CUDA && fc->sw_format == sw &&
+            fc->width >= avctx->width && fc->height >= avctx->height)
+            return 0;
+        if (!avctx->hw_device_ctx) {
+            av_log(avctx, AV_LOG_ERROR, "the CUDA frames context is not for %s %dx%d\n",
+                   av_get_pix_fmt_name(sw), avctx->width, avctx->height);
+            return AVERROR(EINVAL);
+        }
+    }
+    ref = av_hwframe_ctx_alloc(avctx->hw_device_ctx);
+    if (!ref) return AVERROR(ENOMEM);
+    fc = (AVHWFramesContext*)ref->data;
+    fc->format = AV_PIX_FMT_CUDA;
+    fc->sw_format = sw;
+    fc->width = avctx->width;
+    fc->height = avctx->height;
+    if ((ret = av_hwframe_ctx_init(ref)) < 0) {
+        av_buffer_unref(&ref);
+        return ret;
+    }
+    av_buffer_unref(&avctx->hw_frames_ctx);
+    avctx->hw_frames_ctx = ref;
+    return 0;
+}
+#endif
+
+/* Output format for frames of sw: CUDA frames when the caller asks for them
+ * (get_format) and can have them, else sw. */
+static int negotiate_format(AVCodecContext* avctx, enum AVPixelFormat sw)
+{
+    NvProResDecContext* s = avctx->priv_data;
+    enum AVPixelFormat fmts[3];
+    int n = 0, ret;
+
+    if (sw == s->sw_fmt && avctx->width == s->width && avctx->height == s->height) return 0;
+#if CONFIG_CUDA
+    if (s->cuda) fmts[n++] = AV_PIX_FMT_CUDA;
+#endif
+    fmts[n++] = sw;
+    fmts[n] = AV_PIX_FMT_NONE;
+    ret = ff_get_format(avctx, fmts);
+    if (ret < 0) return ret;
+    s->memory = NVPRORES_MEMORY_HOST;
+#if CONFIG_CUDA
+    if (ret == AV_PIX_FMT_CUDA) {
+        int err = setup_cuda_frames(avctx, sw);
+        if (err < 0) return err;
+        s->memory = NVPRORES_MEMORY_DEVICE;
+    }
+#endif
+    avctx->pix_fmt = ret;
+    s->sw_fmt = sw;
+    s->width = avctx->width;
+    s->height = avctx->height;
+    return 0;
+}
+
 static av_cold int nvpr_decode_init(AVCodecContext* avctx)
 {
     NvProResDecContext* s = avctx->priv_data;
     int err = 0;
 
+    s->sw_fmt = AV_PIX_FMT_NONE;
+#if CONFIG_CUDA
+    s->cuda = cuda_device_usable(avctx);
+#endif
     s->dec = nvprores_decoder_create(s->backend, s->device, s->threads, &err);
     if (!s->dec) {
         av_log(avctx, AV_LOG_ERROR, "nvprores: %s\n", nvprores_error_string(err));
@@ -107,8 +228,11 @@ static int submit_packet(AVCodecContext* avctx, int tail)
         return AVERROR_INVALIDDATA;
     }
     if ((ret = ff_set_dimensions(avctx, fi.width, fi.height)) < 0) return ret;
-    avctx->pix_fmt = pick_format(&fi, s->precision, &nvfmt);
-    if (avctx->pix_fmt == AV_PIX_FMT_NONE) return AVERROR_INVALIDDATA;
+    {
+        const enum AVPixelFormat sw = pick_format(&fi, s->precision, &nvfmt);
+        if (sw == AV_PIX_FMT_NONE) return AVERROR_INVALIDDATA;
+        if ((ret = negotiate_format(avctx, sw)) < 0) return ret;
+    }
     /* as proresdec in FFmpeg 9.1: the header values, unchanged */
     avctx->color_primaries = fi.color_primaries;
     avctx->color_trc = fi.color_trc;
@@ -126,7 +250,7 @@ static int submit_packet(AVCodecContext* avctx, int tail)
 
     memset(&img, 0, sizeof(img));
     img.format = nvfmt;
-    img.memory = NVPRORES_MEMORY_HOST;
+    img.memory = s->memory;   /* CUDA frames: device pointers, the software format's planes */
     img.width = fi.width;
     img.height = fi.height;
     for (int i = 0; i < 4; i++) {
@@ -237,6 +361,21 @@ static const AVOption options[] = {
     { NULL }
 };
 
+#if CONFIG_CUDA
+static const AVCodecHWConfigInternal* const nvpr_dec_hw_configs[] = {
+    &(const AVCodecHWConfigInternal) {
+        .public = {
+            .pix_fmt     = AV_PIX_FMT_CUDA,
+            .methods     = AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX |
+                           AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX,
+            .device_type = AV_HWDEVICE_TYPE_CUDA,
+        },
+        .hwaccel = NULL,
+    },
+    NULL
+};
+#endif
+
 static const AVClass nvpr_decoder_class = {
     .class_name = "prores_cuda decoder",
     .item_name  = av_default_item_name,
@@ -257,5 +396,8 @@ const FFCodec ff_prores_cuda_decoder = {
     FF_CODEC_RECEIVE_FRAME_CB(nvpr_receive_frame),
     .flush          = nvpr_decode_flush,
     .close          = nvpr_decode_close,
+#if CONFIG_CUDA
+    .hw_configs     = nvpr_dec_hw_configs,
+#endif
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
 };

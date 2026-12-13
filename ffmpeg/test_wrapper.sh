@@ -81,6 +81,36 @@ run_hw() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
         echo "FAIL $name (CUDA frames)"; fail=$((fail+1))
     fi
 }
+# Decoding into CUDA frames (-hwaccel cuda, primary context): downloaded,
+# the same samples as prores -cpuflags 0. hwdownload fails on host frames,
+# so a decoder that fell back to them fails the case.
+HWDEC="-init_hw_device cuda=cu:0,primary_ctx=1 -hwaccel cuda -hwaccel_device cu -hwaccel_output_format cuda"
+run_hwdec() {   # NAME LAVFI_SOURCE FRAMES "encoder options" SW_FORMAT ["decoder options"]
+    name=$1 src=$2 frames=$3 opts=$4 fmt=$5 dopts=${6:-}
+    $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
+        { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
+    got=$($ff -v error $HWDEC -c:v prores_cuda $dopts -i "$work/ks.mov" -vf "hwdownload,format=$fmt" \
+          -f rawvideo - | md5sum | cut -c1-32)
+    if [ "$got" = "$(pix "$work/ks.mov" "-cpuflags 0")" ]; then
+        echo "ok   $name (decoded to CUDA frames, $fmt)"; pass=$((pass+1))
+    else
+        echo "FAIL $name (decoded to CUDA frames, $fmt)"; fail=$((fail+1))
+    fi
+}
+# Transcode on the GPU: decode into CUDA frames, encode them in place. The
+# packets are prores_ks's for the frames FFmpeg's own decoder gives.
+run_transcode() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
+    name=$1 src=$2 frames=$3 opts=$4
+    $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/src.mov" &&
+    $ff -v error -y -cpuflags 0 -i "$work/src.mov" -c:v prores_ks $opts "$work/ks.mov" ||
+        { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
+    if $ff -v error -y $HWDEC -c:v prores_cuda -i "$work/src.mov" -c:v prores_cuda $opts "$work/nv.mov" &&
+       [ "$(pkts "$work/nv.mov")" = "$(pkts "$work/ks.mov")" ]; then
+        echo "ok   $name (GPU transcode)"; pass=$((pass+1))
+    else
+        echo "FAIL $name (GPU transcode)"; fail=$((fail+1))
+    fi
+}
 case " $backends " in
 *" cuda "*)
     if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
@@ -94,6 +124,20 @@ case " $backends " in
         run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
         run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"
         run_hw hw_xq_a8   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff,format=yuva444p10le" 6 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
+        run_hwdec hwdec_422   "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq" yuv422p10le
+        run_hwdec hwdec_tff   "testsrc2=s=720x486:r=25,format=yuv422p10le,$N,setfield=tff" 6 "-profile:v lt -flags +ildct" yuv422p10le
+        run_hwdec hwdec_4444a "testsrc2=s=640x360:r=25,format=yuva444p10le,$N" 6 "-profile:v 4444" yuva444p12le
+        run_hwdec hwdec_4444  "testsrc2=s=640x360:r=25,format=yuv444p10le,$N" 6 "-profile:v 4444" yuv444p12le
+        run_hwdec hwdec_d1    "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 5 "-profile:v hq" yuv422p10le "-frames_in_flight 1"
+        run_transcode tc_422  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq"
+        # without the primary context: host frames, with a warning
+        $ff -v error -y -f lavfi -i "testsrc2=s=320x240:r=25,format=yuv422p10le" -frames:v 2 -c:v prores_ks "$work/ks.mov"
+        if [ "$($ff -v error -init_hw_device cuda=cu:0 -hwaccel cuda -hwaccel_device cu -c:v prores_cuda \
+                -i "$work/ks.mov" -f rawvideo - 2>/dev/null | md5sum | cut -c1-32)" = "$(pix "$work/ks.mov" "-cpuflags 0")" ]; then
+            echo "ok   hwdec_no_primary (host frames)"; pass=$((pass+1))
+        else
+            echo "FAIL hwdec_no_primary"; fail=$((fail+1))
+        fi
     else
         echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
     fi ;;

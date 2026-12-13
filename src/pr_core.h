@@ -759,14 +759,46 @@ PR_HD int estimate_plane(int* error, const int16_t* blocks, int blocks_per_slice
 }
 
 // A lower bound on estimate_plane(.., q), much cheaper to compute: the
-// exact DC bits plus 3 bits per nonzero AC coefficient (each costs at
-// least one bit of run code, one of level code and a sign bit). Level k
-// is nonzero exactly when |coefficient| >= its quantiser, so no division.
-// When the bound exceeds a budget, the estimate does too.
+// exact DC bits plus, per nonzero AC coefficient, one bit of run code, a
+// sign bit and the shortest codeword of its level over every level
+// codebook (level_bits_min). When the bound exceeds a budget, the estimate
+// does too.
 //
 // bound_plane_upto(.., q) bounds estimate_plane(.., q') for every q' <= q at
-// once: a nonzero level at q is nonzero at every smaller q, and every DC
+// once: a level at q is at most the level at every smaller q, and every DC
 // codeword takes at least one bit.
+
+// The shortest level codeword (estimate_vlc(lev_to_cb(i), level - 1) over
+// every i) for level >= 1: one bit more at each level of 1, 2, 3 and
+// 2^k - 3, 2^k - 1 for k >= 3 (prores_tests checks it).
+PR_HD int level_bits_min(int level)
+{
+    if (level <= 3) return level;
+    const int k = pr_log2((uint32_t)level + 3);   // 2^k - 3 <= level < 2^(k+1) - 3
+    return 2 * k - 2 + (level >= (1 << k) - 1);
+}
+
+// The levels at which level_bits_min grows, after 1: 2, 3, 5, 7, 13, 15, ...
+PR_HD int level_bits_next(int t) { return t == 2 ? 3 : ((t + 3) & (t + 2)) == 0 ? t + 2 : 2 * t - 1; }
+
+// The AC part of bound_plane: at least 2 + level_bits_min(level) bits per
+// nonzero level (3 at a zero matrix entry, which count_nonzero_ac counts as
+// nonzero).
+template <class C>
+PR_HD int ac_bound_bits(const C& c, int blocks_per_slice, const uint8_t* scan, const uint8_t* mat,
+                        int q)
+{
+    int bits = 0;
+    for (int i = 1; i < 64; i++) {
+        const int k = pr_ldg(scan + i);
+        const int d = qm_at(mat, k, q);
+        for (int b = 0; b < blocks_per_slice; b++) {
+            const int ax = pr_abs(c.at(b, k));
+            if (ax >= d) bits += d ? 2 + level_bits_min(ax / d) : 3;
+        }
+    }
+    return bits;
+}
 template <class C>
 PR_HD int count_nonzero_ac(const C& c, int blocks_per_slice, const uint8_t* scan,
                            const uint8_t* mat, int q)
@@ -797,11 +829,25 @@ enum { NZ_ALWAYS = 129 };
 
 PR_HD int nonzero_upto(int v, int m) { return m ? pr_min(pr_abs(v) / m, (int)NZ_ALWAYS) : NZ_ALWAYS; }
 
+// ac_bound_bits from the nonzero_upto counts, for every q >= 1 at once:
+// above(b) = AC coefficients with nonzero_upto >= b for b <= NZ_ALWAYS, z of
+// them at zero matrix entries. A coefficient's level at q is
+// nonzero_upto / q (for m != 0), so level >= t exactly when nonzero_upto >=
+// t * q; the counts above NZ_ALWAYS are not known and left out, so this is
+// at most ac_bound_bits.
+template <class A>
+PR_HD int ac_bound_counts(const A& above, int z, int q)
+{
+    int bits = 3 * above(q);
+    for (int t = 2; t * q <= NZ_ALWAYS; t = level_bits_next(t)) bits += above(t * q) - z;
+    return bits;
+}
+
 template <class C>
 PR_HD int bound_plane_upto(const C& c, int blocks_per_slice, const uint8_t* scan,
                            const uint8_t* mat, int q)
 {
-    return (blocks_per_slice + 3 * count_nonzero_ac(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
+    return (blocks_per_slice + ac_bound_bits(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
 }
 
 template <class C>
@@ -810,7 +856,7 @@ PR_HD int bound_plane(const C& c, int blocks_per_slice, const uint8_t* scan, con
 {
     int dummy = 0;
     const int bits = estimate_dcs(&dummy, c, blocks_per_slice, qm_at(mat, 0, q));
-    return (bits + 3 * count_nonzero_ac(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
+    return (bits + ac_bound_bits(c, blocks_per_slice, scan, mat, q) + 7) & ~7;
 }
 
 // ---------------------------------------------------------------- alpha

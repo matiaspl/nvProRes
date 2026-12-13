@@ -167,7 +167,17 @@ check gpu_verify_nographs env NVPRORES_CUDA_GRAPHS=0 "$build/prores_gpu_tests" v
 check gpu_verify_regrow env NVPRORES_CUDA_PACKET_BYTES=4096 "$build/prores_gpu_tests" verify --quick
 # the decoder in chunks of 3 slices (a frame is chunked on its own only when
 # several of its coefficient buffers do not fit the L2 cache)
+# the chunks run on two lanes; also launched directly (no graph) and on
+# one lane
 check gpu_verify_chunks env NVPRORES_CUDA_DECODE_CHUNK_SLICES=3 "$build/prores_gpu_tests" verify --quick
+check gpu_verify_chunks_nographs env NVPRORES_CUDA_DECODE_CHUNK_SLICES=3 NVPRORES_CUDA_GRAPHS=0 "$build/prores_gpu_tests" verify --quick
+check gpu_verify_chunks_1lane env NVPRORES_CUDA_DECODE_CHUNK_SLICES=3 NVPRORES_CUDA_DECODE_LANES=1 "$build/prores_gpu_tests" verify --quick
+# 10-bit planar images through the conversion kernels instead of plane copies
+check gpu_verify_nodirect env NVPRORES_CUDA_DIRECT=0 "$build/prores_gpu_tests" verify --quick
+# rate estimates per thread on every list (so the overquant window is on
+# for small frames too) and per warp on every list
+check gpu_verify_est_threads env NVPRORES_CUDA_SERIAL_THREADS=1 "$build/prores_gpu_tests" verify --quick
+check gpu_verify_est_warps env NVPRORES_CUDA_SERIAL_THREADS=1000000000 "$build/prores_gpu_tests" verify --quick
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check parity_cuda_chunks env NVPRORES_CUDA_DECODE_CHUNK_SLICES=2 FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"

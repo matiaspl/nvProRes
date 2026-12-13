@@ -47,6 +47,8 @@
 #include "pr_cuda.h"
 #include "pr_warp.cuh"
 
+#include <cstdlib>
+
 
 namespace nvpr {
 namespace gpu {
@@ -63,6 +65,7 @@ constexpr int kThreads = 128;
 constexpr long long kThreadListFactor = 2;
 // Quantisers per overquant pass (<= QEST_SLOTS).
 constexpr int kOverquantPass = OVERQUANT_PASS;
+constexpr int kOverquantWindow = 8;
 
 // Grids are at most (2^31 - 1) x 65535 blocks; every count here is far
 // below that, so indices are 32-bit (64-bit division is a long software
@@ -217,7 +220,7 @@ __device__ __forceinline__ int* qest_slot(const EncParams& P, int si, int p, int
 // sooner, but issues ~1.5-2x the instructions of a thread, so the
 // per-thread form wins once there are enough estimates to fill the GPU
 // (P.serial_threads; measured on an RTX 4000 Ada).
-__device__ __forceinline__ void est_plane_thread(const EncParams& P, int si, int p, int q0, int j)
+__device__ __forceinline__ int est_plane_thread(const EncParams& P, int si, int p, int q0, int j)
 {
     const SliceGeom s = P.slices[si];
     int error = 0;
@@ -226,6 +229,7 @@ __device__ __forceinline__ void est_plane_thread(const EncParams& P, int si, int
     int* out = qest_slot(P, si, p, j);
     out[0] = bits;
     out[1] = error;
+    return bits;
 }
 
 __device__ __forceinline__ int est_plane_warp(const EncParams& P, WarpQTable& t, int si, int p,
@@ -254,7 +258,7 @@ __global__ void k_est_planes_thread(EncParams P, int q0, int n)
     const unsigned i = thread_index();
     const int si = (int)(i / (unsigned)n), j = (int)(i - (unsigned)si * (unsigned)n);
     if (si >= P.g.total_slices) return;
-    est_plane_thread(P, si, (int)blockIdx.y, q0, j);
+    (void)est_plane_thread(P, si, (int)blockIdx.y, q0, j);
 }
 
 // The same, warp per estimate.
@@ -268,19 +272,26 @@ __global__ void k_est_planes_warp(EncParams P, int q0, int n)
 }
 
 // Before the overquant search, warp per (slice, plane) of the slices still
-// searching, grid.y = plane: count_nonzero_ac for every quantiser at once.
-// Each AC coefficient goes to bin nonzero_upto (the highest q at which its
-// level is nonzero), and P.nzc[q] is the number in bins q and above, so the
-// bounds below cost one load per (plane, q) instead of a pass over the
-// plane. Bins are shared-memory counters; the suffix sum is a warp scan,
-// each lane taking 5 adjacent bins.
+// searching, grid.y = plane: the AC part of bound_plane for every quantiser
+// at once. Each AC coefficient goes to bin nonzero_upto (the highest q at
+// which its level is nonzero); the number in bins b and above counts the
+// levels >= b / q at every q, and P.nzc[q] is ac_bound_counts of those
+// counts, so the bounds below cost one load per (plane, q) instead of a
+// pass over the plane. Bins are shared-memory counters; the suffix sum is a
+// warp scan, each lane taking 5 adjacent bins.
 constexpr int kHistBins = 5 * 32;
 static_assert(NZC_Q <= kHistBins, "k_oq_hist bins");
 
-__device__ __forceinline__ int nonzero_count(const EncParams& P, int si, int p, int q)
+// ac_bound_counts of plane p of slice si at q (k_oq_hist).
+__device__ __forceinline__ int ac_bound(const EncParams& P, int si, int p, int q)
 {
     return P.nzc[((size_t)si * 3 + p) * NZC_Q + q];
 }
+
+struct SharedAbove {
+    const int* h;
+    __device__ int operator()(int b) const { return h[b]; }
+};
 
 __global__ void k_oq_hist(EncParams P)
 {
@@ -297,13 +308,16 @@ __global__ void k_oq_hist(EncParams P)
     const uint8_t* mat = plane_mat(P, p);
     int* h = hist[w];
     for (int b = l; b < kHistBins; b += 32) h[b] = 0;
+    int zero_entries = 0;   // AC positions with a zero matrix entry
     for (int i = l; i < 64; i += 32) {
         const int k = pr_ldg(scan + i);
         QDiv qd;
         qd.init(qm_at(mat, k, 1));   // the matrix entry itself
         qm[w][i] = qd.m;
         qk[w][i] = qd.d | ((uint32_t)k << 16);
+        zero_entries += i && !qd.d;
     }
+    for (int o = 16; o; o >>= 1) zero_entries += __shfl_xor_sync(kFullMask, zero_entries, o);
     __syncwarp();
     const int lognb = pr_log2((uint32_t)nb), total = 63 * nb;
     for (int pos = l; pos < total; pos += 32) {
@@ -328,10 +342,14 @@ __global__ void k_oq_hist(EncParams P)
         if (l + o < 32) above += x;
     }
     above -= sum;   // bins of the lanes above this one
+    __syncwarp();
+    for (int t = 0; t < 5; t++) h[5 * l + t] = v[t] + above;   // h[b]: nonzero_upto >= b
+    __syncwarp();
     uint16_t* out = P.nzc + ((size_t)si * 3 + p) * NZC_Q;
+    const SharedAbove ab{ h };
     for (int t = 0; t < 5; t++) {
         const int q = 5 * l + t;
-        if (q < NZC_Q) out[q] = (uint16_t)(v[t] + above);
+        if (q < NZC_Q) out[q] = (uint16_t)(q ? ac_bound_counts(ab, zero_entries * nb, q) : 3 * h[0]);
     }
 }
 
@@ -348,7 +366,17 @@ __global__ void k_oq_hist(EncParams P)
 // coefficient loads in k_est_work) and comes roughly in order of q, so
 // k_est_work reaches each slice's first fit early and skips the
 // quantisers above it.
-__global__ void k_oq_bound(EncParams P, int q0, int n, int list)
+//
+// With window > 0 (a pass of at most OQ_COARSE_MAX quantisers, so one warp
+// holds a slice's) and a list long enough for the per-thread form, which
+// cannot skip: a slice's first `window` listed quantisers go to list `list`
+// and the others to list `list + 1`, which k_est_work estimates afterwards,
+// per warp, only below the slice's first fit. Noisy 2160p HQ re-encoded
+// lists all 16 quantisers of the first pass for most slices and fits at
+// the 2nd to 7th, so that list was mostly estimates nobody reads (its
+// k_est_work 2.04 -> 1.72 ms with a window of 8; 4 and 6 were slower than
+// none, their first list going per warp).
+__global__ void k_oq_bound(EncParams P, int q0, int n, int list, int window)
 {
     const EncGeom& g = P.g;
     const unsigned i = thread_index();
@@ -356,10 +384,10 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
     const int jb = (int)(rest / ns), si = (int)(rest - (unsigned)jb * ns);
     const int j = jb * 32 + (int)(i & 31);
     if (jb * 32 >= n) return;   // past the last block (warp-uniform)
-    if (j >= n) return;
-    if (P.est[si].overquant >= 0) return;
+    if (P.est[si].overquant >= 0) return;   // warp-uniform: a warp is one slice
     const int q = q0 + j;
-    if (q < 127) {
+    bool listed = j < n;
+    if (listed && q < 127) {
         const SliceGeom s = P.slices[si];
         const int budget = g.bits_per_mb * s.mbs;
         int bound = P.qall[si] ? budget + 1 : (g.alpha_bits ? P.alpha_est[si] : 0);
@@ -368,7 +396,7 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
             int dummy = 0;
             const int dc = estimate_dcs(&dummy, slice_coeff(P, p, si), nb,
                                         qm_at(plane_mat(P, p), 0, q));
-            bound += (dc + 3 * nonzero_count(P, si, p, q) + 7) & ~7;   // bound_plane
+            bound += (dc + ac_bound(P, si, p, q) + 7) & ~7;   // bound_plane
         }
         if (bound > budget) {
             for (int p = 0; p < 3; p++) {
@@ -376,9 +404,23 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
                 out[0] = QEST_TOO_MANY;
                 out[1] = 0;
             }
-            return;
+            listed = false;
         }
     }
+    const bool coarse = n > 2 * OVERQUANT_PASS ||
+                        (long long)g.total_slices * n * 3 < kThreadListFactor * P.serial_threads;
+    if (window > 0 && !coarse) {
+        const unsigned m = __ballot_sync(kFullMask, listed);
+        if (!listed) return;
+        P.oq_acc[si * QEST_SLOTS + j] = 0;
+        const int item = si * QEST_SLOTS + j;
+        if (__popc(m & ((1u << (i & 31)) - 1)) >= window)
+            P.work[atomicAdd(&P.work_count[4 * (list + 1) + 1], 1)] = item;   // OqList rest
+        else
+            P.work[g.total_slices * OQ_COARSE_MAX + atomicAdd(&P.work_count[4 * list + 1], 1)] = item;
+        return;
+    }
+    if (!listed) return;
     P.oq_acc[si * QEST_SLOTS + j] = 0;
     // Every OQ_COARSE-th quantiser goes first: its fits cap the others.
     // Not in a short pass (the first one, OVERQUANT_PASS quantisers) whose
@@ -386,8 +428,6 @@ __global__ void k_oq_bound(EncParams P, int q0, int n, int list)
     // skip, and coarse items break up the slices' runs of neighbouring
     // quantisers that its threads share loads on (2160p synthetic list 1.31
     // -> 1.37 ms).
-    const bool coarse = n > 2 * OVERQUANT_PASS ||
-                        (long long)g.total_slices * n * 3 < kThreadListFactor * P.serial_threads;
     if (coarse && j % OQ_COARSE == OQ_COARSE - 1) {
         P.work[atomicAdd(&P.work_count[4 * list], 1)] = si * QEST_SLOTS + j;
     } else {
@@ -413,7 +453,7 @@ __global__ void k_oq_bound_all(EncParams P, int q0, int n)
         const int budget = g.bits_per_mb * s.mbs;
         int bound = g.alpha_bits ? P.alpha_est[si] : 0;
         for (int p = 0; p < 3 && bound <= budget; p++)   // bound_plane_upto
-            bound += (s.mbs * g.bpm[p] + 3 * nonzero_count(P, si, p, qtop) + 7) & ~7;
+            bound += (s.mbs * g.bpm[p] + ac_bound(P, si, p, qtop) + 7) & ~7;
         all_over = bound > budget;
     }
     P.qall[si] = all_over;
@@ -491,12 +531,15 @@ struct OqList {
     int* next;
     bool threads;   // the per-thread form
 
-    __device__ __forceinline__ void init(const EncParams& P, int list)
+    // rest: the second list of a windowed pass (k_oq_bound), all of it
+    // "fine" and stored from the start of P.work (such a pass has no coarse
+    // items, and at most OQ_COARSE_MAX quantisers per slice).
+    __device__ __forceinline__ void init(const EncParams& P, int list, bool rest)
     {
-        cc = *(volatile int*)&P.work_count[4 * list];
+        cc = rest ? 0 : *(volatile int*)&P.work_count[4 * list];
         cf = *(volatile int*)&P.work_count[4 * list + 1];
         coarse = P.work;
-        fine = P.work + P.g.total_slices * OQ_COARSE_MAX;
+        fine = rest ? P.work : P.work + P.g.total_slices * OQ_COARSE_MAX;
         next = &P.work_count[4 * list + 2];
         tc = ((cc + 31) & ~31) * 3;
         tasks = tc + ((cf + 31) & ~31) * 3;
@@ -505,23 +548,26 @@ struct OqList {
 };
 
 // grid (work_blocks, 3). Per thread, for lists longer than the device runs
-// at once, where little can be skipped: grid.y = plane, grid-stride over
-// the list (coarse items, then the rest), no fit tracking. Variants with
+// at once: grid.y = plane, grid-stride over the list (coarse items, then
+// the rest). It tracks fits, but only a windowed pass's second list (rest)
+// skips, by the fits its first list found. Variants with
 // skipping, one task order for all planes, or the counter were 20-45%
 // slower on a 2160p list of 47,500 items (1.31 ms). Per warp: the
 // grid.y = 0 blocks only, each warp taking a task from the counter when it
 // is free (fetching the next one ahead claimed tasks before their fits
 // were known: 1080p clean 0.32 -> 0.36 ms).
-__global__ void k_est_work(EncParams P, int q0, int list)
+__global__ void k_est_work(EncParams P, int q0, int list, int rest)
 {
     __shared__ WarpQTable tab[kWarps];
     OqList L;
-    L.init(P, list);
+    L.init(P, list, rest != 0);
+    if (rest) L.threads = false;   // a windowed pass's second list: see launch_estimate
     if (L.threads) {
         const int n = L.cc + L.cf, p = (int)blockIdx.y;
         for (int t = (int)thread_index(); t < n; t += (int)(gridDim.x * blockDim.x)) {
             const int w = t < L.cc ? L.coarse[t] : L.fine[t - L.cc];
-            est_plane_thread(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS);
+            oq_plane_done(P, w / QEST_SLOTS, w % QEST_SLOTS, q0 + w % QEST_SLOTS,
+                          est_plane_thread(P, w / QEST_SLOTS, p, q0, w % QEST_SLOTS));
         }
         return;
     }
@@ -566,7 +612,7 @@ __global__ void k_est_q(EncParams P)
     const int si = (int)thread_index();
     if (si >= g.total_slices) return;
     if (si == 0)
-        for (int k = 0; k < 8; k++) P.work_count[k] = 0;
+        for (int k = 0; k < 4 * OQ_LISTS; k++) P.work_count[k] = 0;
     const SliceGeom s = P.slices[si];
     SliceEst& e = P.est[si];
     const int alpha = g.alpha_bits ? P.alpha_est[si] : 0;
@@ -993,6 +1039,15 @@ int est_work_blocks_per_sm()
     return e == cudaSuccess && n > 0 ? n : 1;
 }
 
+// Quantisers of a slice that a short overquant pass estimates before the
+// others (k_oq_bound's window); NVPRORES_CUDA_OQ_WINDOW sets it, 0 turns it
+// off.
+static int oq_window()
+{
+    const char* e = std::getenv("NVPRORES_CUDA_OQ_WINDOW");
+    return e && *e ? std::atoi(e) : kOverquantWindow;
+}
+
 void launch_estimate(const EncParams& p, cudaStream_t stream)
 {
     const EncGeom& g = p.g;
@@ -1012,18 +1067,27 @@ void launch_estimate(const EncParams& p, cudaStream_t stream)
     const int first = g.max_quant + 1;
     const int n1 = pr_min(kOverquantPass, 129 - first);
     const int passes[2][2] = { { first, n1 }, { first + n1, 129 - first - n1 } };
+    static const int window = oq_window();
     if (n1 > 0) PR_LAUNCH(k_oq_hist, warp_grid(g.total_slices, 3), stream, p);
     for (int k = 0; k < 2; k++) {
         const int q0 = passes[k][0], n = passes[k][1];
         if (n <= 0) continue;
         const long long items = (long long)g.total_slices * n;
+        // pass k: list 2k, and 2k + 1 for the second list of a windowed pass
+        const int w = n <= OQ_COARSE_MAX && window < n ? window : 0;
+        const dim3 grid((unsigned)pr_min((long long)p.work_blocks, (items * 3 + kWarps - 1) / kWarps), 3);
         PR_LAUNCH(k_oq_bound_all, pr_grid(g.total_slices), stream, p, q0, n);
         PR_LAUNCH(k_oq_bound, pr_grid((long long)g.total_slices * ((n + 31) & ~31)), stream, p,
-                  q0, n, k);
+                  q0, n, 2 * k, w);
         // The blocks the device runs at once; their warps take tasks from
         // the list's counter until it runs out.
-        PR_LAUNCH(k_est_work, dim3((unsigned)pr_min((long long)p.work_blocks, (items * 3 + kWarps - 1) / kWarps), 3),
-                  stream, p, q0, k);
+        // A windowed pass: its second list always per warp, which skips
+        // above the fits of the first. The per-thread form starts every
+        // item at once, so it would skip none, and the items left are the
+        // slices' hardest planes, where one thread's walk takes hundreds of
+        // microseconds.
+        PR_LAUNCH(k_est_work, grid, stream, p, q0, 2 * k, 0);
+        if (w) PR_LAUNCH(k_est_work, grid, stream, p, q0, 2 * k + 1, 1);
         PR_LAUNCH(k_overquant, pr_grid(g.total_slices), stream, p, q0, n);
     }
 }
