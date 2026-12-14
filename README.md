@@ -150,63 +150,71 @@ Point-in-time measurements, each tied to a commit and a machine:
   a level-aware lower bound and a window in the first overquant pass;
   GPU-only 2160p HQ transcode 176 → 185 fps noisy, 291 → 307 fps clean,
   library 1080p encode 3 in flight 1061 → 1176-1188 fps; packets unchanged
+- [2026-12-13, RTX 4000 Ada, `main` after both](docs/benchmarks/2026-12-13-rtx4000ada-main.md):
+  full `gpu_bench.sh` run of `1c43f2a` (the tables below), and why huge
+  pages slow 1080p uploads: glibc then returns freed frame memory to the
+  kernel and faults it in again every frame (1,329 faults per frame
+  against 9)
 
-Latest results: the [long runs](docs/benchmarks/2026-12-07-rtx4000ada-long-runs.md)
-from `47cb5fa`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
+Latest results: a [full `gpu_bench.sh` run](docs/benchmarks/2026-12-13-rtx4000ada-main.md)
+of `1c43f2a`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
 frames read from `/dev/shm` and looped (4,800 frames at 1080p, 600 at
 2160p HQ, 300 at 2160p 4444), null output, frames per second. Encode
 packets are byte-identical to `prores_ks` in every case. `prores_cuda` runs
 at its defaults: 3 frames in flight for host frames, 8 for CUDA frames
 (`-vf format=<source format>,hwupload`), 3 for decoding. Each run includes
-creating the CUDA context (0.17-0.31 s).
+creating the CUDA context (0.2-0.3 s).
 
 | Case | FFmpeg alone | Encode: `prores_ks` | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD | CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1080p HQ, clean | 811 | 15.8 | 696 | 751 | 747 | 505 | 1105 |
-| 1080p HQ, noisy | 718 | 1.0 | 518 | 680 | 665 | 85.6 | 723 |
-| 1080p Proxy, noisy | 747 | 1.1 | 594 | 621 | 651 | 184 | 953 |
-| 1080i HQ (TFF), noisy | 687 | 1.0 | 584 | 666 | 638 | 85.4 | 689 |
-| 2160p HQ, clean | 91.5 | 4.1 | 92.2 | 68.3 | 68.1 | 132 | 343 |
-| 2160p HQ, noisy | 86.9 | 0.3 | 86.6 | 68.9 | 69.5 | 21.5 | 95.0 |
-| 2160p 4444 + alpha, clean | 24.1 | 3.7 | 22.0 | 21.8 | 21.8 | 82.2 | 165 |
-| 2160p 4444 + alpha, noisy | 23.4 | 2.4 | 22.1 | 21.4 | 21.7 | 10.8 ¹ | 22.0 ¹ |
+| 1080p HQ, clean | 716 | 15.8 | 616 | 640 | 657 | 506 | 1237 |
+| 1080p HQ, noisy | 802 | 1.0 | 558 | 768 | 752 | 85.9 | 782 |
+| 1080p Proxy, noisy | 829 | 1.1 | 636 | 713 | 715 | 183 | 1152 |
+| 1080i HQ (TFF), noisy | 761 | 1.0 | 596 | 716 | 681 | 86.1 | 746 |
+| 2160p HQ, clean | 87.9 | 4.1 | 89.3 | 67.8 | 69.1 | 133 | 352 |
+| 2160p HQ, noisy | 97.8 | 0.3 | 76.2 | 71.8 | 70.5 | 21.4 | 171 |
+| 2160p 4444 + alpha, clean | 22.8 | 3.6 | 21.6 | 21.0 | 22.2 | 81.8 | 173 |
+| 2160p 4444 + alpha, noisy | 24.4 | 2.4 | 21.6 | 21.6 | 22.3 | 10.7 ¹ | 21.9 ¹ |
 
 ¹ Decoded from 30 frames' packets, looped (the whole source's do not fit
 in the host's `/dev/shm`).
 
 "Noisy" sources (`noise=alls=8`) send most slices into the overquant search,
 where `prores_ks` drops to 0.3-1.1 fps at HQ and Proxy; CUDA encodes them
-about 290-540x faster.
+about 250-600x faster.
+FFmpeg's own rate (the "FFmpeg alone" column) varies by about ±10% between
+runs on this shared host, and every encode here is held near it.
 At 2160p, without huge pages, FFmpeg itself cannot deliver more frames: its
 raw-frame path (page faults on each new 33-66 MB frame, plan item 30) caps
 every encode near the "FFmpeg alone" column, and uploading first only adds
 work there. With `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`
-(`GPU_BENCH_HUGETLB=1`), which lifts that cap but slows 1080p uploads, so it
-is not the default:
+(`GPU_BENCH_HUGETLB=1`), which lifts that cap but slows 1080p uploads 2.3x,
+so it is not the default (why: plan item 30):
 
-| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD | CUDA |
+| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD ² | CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2160p HQ, clean | 188 | 148 | 157 | 161 | 137 | 349 |
-| 2160p HQ, noisy | 196 | 140 | 172 | 164 | 21.5 | 99.6 |
-| 2160p 4444 + alpha, clean | 76.7 | 67.3 | 70.7 | 71.1 | 86.9 | 169 |
-| 2160p 4444 + alpha, noisy | 75.7 | 60.8 | 66.3 | 66.6 | 12.1 ¹ | 31.8 ¹ |
+| 2160p HQ, clean | 181 | 143 | 150 | 150 | 137 | 355 |
+| 2160p HQ, noisy | 183 | 116 | 165 | 159 | 21.5 | 178 |
+| 2160p 4444 + alpha, clean | 71.8 | 64.7 | 65.7 | 67.6 | 86.9 | 178 |
+| 2160p 4444 + alpha, noisy | 70.5 | 59.2 | 62.0 | 63.4 | 12.1 ¹ | 50.7 ¹ |
+
+² From the 2026-12-07 run: this run skipped the CPU codecs
+(`GPU_BENCH_SKIP_CPU=1`), which nvProRes does not change.
 
 Through FFmpeg, CUDA frames run at FFmpeg's own upload rate. Host frames
-reach 72-88% of FFmpeg alone where FFmpeg is not the limit: the copy to the
+reach 63-90% of FFmpeg alone where FFmpeg is not the limit: the copy to the
 GPU runs on FFmpeg's encoder thread (see [FFmpeg](#ffmpeg)). Through the C
-API the GPU does more (60 frames from memory, 3 frames in flight, pageable /
-page-locked host memory):
+API the GPU does more (60 frames from memory, 30 at 4444, 3 frames in
+flight, pageable / page-locked host memory):
 
 | Size, format | Encode | Decode |
 | --- | ---: | ---: |
-| 1920x1080 yuv422p10 HQ | 1019 / 1021 fps | 1473 / 1526 fps |
-| 3840x2160 yuv422p10 HQ | 322 / 322 fps | 407 / 512 fps |
-| 3840x2160 yuva444p10 4444 | 166 / 248 fps | 148 / 95 fps |
+| 1920x1080 yuv422p10 HQ | 1092 / 1147 fps | 1473 / 2621 fps |
+| 3840x2160 yuv422p10 HQ | 366 / 348 fps | 399 / 659 fps |
+| 3840x2160 yuva444p10 4444 | 169 / 278 fps | 164 / 249 fps |
 
 Encode figures copy each packet out; handing the packet buffer over
-(`nvprores_encode_retrieve_buffer`) is up to 26% faster at 4444. Decoding
-2160p 4444 into page-locked memory is limited by the PCIe transfer of the
-decoded frames (66 MB each).
+(`nvprores_encode_retrieve_buffer`) is up to 25% faster at 4444.
 
 ## Build
 

@@ -29,6 +29,10 @@
 # GPU_BENCH_CASES="hq_1080 hq_1080_clean ..." runs only those FFmpeg cases;
 # GPU_BENCH_SKIP_CHECKS=1 skips the correctness stage; GPU_BENCH_NO_NSYS=1
 # skips the nsys passes (they also need `nsys`, from PATH or next to nvcc).
+# GPU_BENCH_SKIP_CPU=1 skips the timed runs of the CPU codecs (prores_ks,
+# FFmpeg's prores decoders, prores_cuda -backend cpu), which take most of a
+# noisy case's time and do not change with nvProRes's CUDA code; the
+# prores_ks encode that the packet check compares against still runs.
 #
 # GPU_BENCH_DRY=1 runs everything without a GPU (the CUDA rows then fail);
 # it exists to test this script.
@@ -307,6 +311,11 @@ pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c
 # noisy sources, stop after SLOW frames; the C decoders read the source
 # once. Decoders read prores_cuda's packets of the whole source, which are
 # byte-identical to prores_ks's (checked on the first SLOW frames).
+# cputime N ARGS...: timeit, or a note when GPU_BENCH_SKIP_CPU is set
+cputime() {
+    if [ -n "${GPU_BENCH_SKIP_CPU:-}" ]; then echo "skipped (GPU_BENCH_SKIP_CPU)"; else timeit "$@"; fi
+}
+
 bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     case " ${GPU_BENCH_CASES:-all} " in *" all "*|*" $1 "*) ;; *) return ;; esac
     local name=$1 size=$2 pix=$3 frames=$4 slow=$5 loops=$6 opts=$7 vf=${8:-}
@@ -334,8 +343,8 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     say "-- $name: $size $pix, $frames frames, $opts, source: testsrc2${noise:+ + $noise}"
     say "   encode (raw frames in RAM -> packets, null output; $runs frames: the source read $((loops + 1)) times)"
     say "     FFmpeg alone (no encode)   $(timeit "$runs" $loop -c:v wrapped_avframe -f null -)  (reading and passing the frames)"
-    say "     prores_ks (FFmpeg)         $(timeit "$slow" $in -frames:v "$slow" -c:v prores_ks $opts -f null -)  ($slow frames)"
-    say "     prores_cuda -backend cpu   $(timeit "$slow" $in -frames:v "$slow" -c:v prores_cuda -backend cpu $opts -f null -)  ($slow frames)"
+    say "     prores_ks (FFmpeg)         $(cputime "$slow" $in -frames:v "$slow" -c:v prores_ks $opts -f null -)  ($slow frames)"
+    say "     prores_cuda -backend cpu   $(cputime "$slow" $in -frames:v "$slow" -c:v prores_cuda -backend cpu $opts -f null -)  ($slow frames)"
     say "     prores_cuda -backend cuda  $(timeit "$runs" $loop -c:v prores_cuda -backend cuda $opts -f null -)"
     local enc_wall dec_wall
     enc_wall=$(wall_ms "$runs")
@@ -371,9 +380,9 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     fi
     rm -f "$src" "$shm/ks.mov"
     say "   decode (packets -> $pix frames, null output; $((dn * (dl + 1))) frames, C decoders $dn)"
-    say "     prores (FFmpeg, SIMD)      $(timeit $((dn * (dl + 1))) -stream_loop "$dl" -i "$dec" -f null -)"
-    say "     prores -cpuflags 0 (C)     $(timeit "$dn" -cpuflags 0 -i "$dec" -f null -)"
-    say "     prores_cuda -backend cpu   $(timeit "$dn" -c:v prores_cuda -backend cpu -i "$dec" -f null -)"
+    say "     prores (FFmpeg, SIMD)      $(cputime $((dn * (dl + 1))) -stream_loop "$dl" -i "$dec" -f null -)"
+    say "     prores -cpuflags 0 (C)     $(cputime "$dn" -cpuflags 0 -i "$dec" -f null -)"
+    say "     prores_cuda -backend cpu   $(cputime "$dn" -c:v prores_cuda -backend cpu -i "$dec" -f null -)"
     say "     prores_cuda -backend cuda  $(timeit $((dn * (dl + 1))) -c:v prores_cuda -backend cuda -stream_loop "$dl" -i "$dec" -f null -)"
     dec_wall=$(wall_ms $((dn * (dl + 1))))
     say "     GPU time of that decode:   $(gpu_ms "$dn" "$dec_wall" -c:v prores_cuda -backend cuda -i "$dec" -f null -)  (nsys, one pass over the packets)"
