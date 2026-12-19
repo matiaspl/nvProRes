@@ -23,8 +23,9 @@
 namespace nvpr {
 namespace gpu {
 
-// Device tables: scan, luma matrix, chroma matrix (64 bytes each).
-enum { TAB_SCAN = 0, TAB_LUMA = 64, TAB_CHROMA = 128, TAB_BYTES = 192 };
+// Device tables: scan, luma matrix, chroma matrix, and (decoder) the
+// inverse scan: the scan position of each coefficient (64 bytes each).
+enum { TAB_SCAN = 0, TAB_LUMA = 64, TAB_CHROMA = 128, TAB_ISCAN = 192, TAB_BYTES = 256 };
 
 // Rate-estimation scratch: bits and error of every (slice, plane) at up to
 // QEST_SLOTS quantisers at once (the profile's range, or one overquant pass,
@@ -96,8 +97,13 @@ struct DecParams {
     // the coefficients of a chunk, written and read within a short time,
     // stay in the GPU's L2 cache and one buffer serves every chunk.
     int first_slice, slice_count;
-    int16_t* coeff[3];       // per chunk slice (64 << coeff_shift[p]) coefficients, zeroed
+    // Per chunk slice (64 << coeff_shift[p]) coefficients in coded order
+    // (position i * blocks + b for scan position i of block b), in groups
+    // of 8; only the groups set in coeff_mask were written, the rest are
+    // zero (GroupMask in pr_kernels.cu).
+    int16_t* coeff[3];
     int coeff_shift[3];      // log2(blocks per slice slot) of each plane
+    unsigned long long* coeff_mask;   // 4 words per slice and plane
     int* qscale;             // per slice
     uint8_t* status;         // per slice: bit p set when plane p decoded, bit 3 header ok
     int* errors;

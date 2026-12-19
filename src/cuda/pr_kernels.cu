@@ -39,7 +39,7 @@
  *
  * Decoder pipeline:
  *   k_dec_entropy   slice header + VLC decode into          thread / (slice, plane)
- *                   coefficients the host cleared
+ *                   coded-order coefficients + group mask
  *   k_dec_idct      dequant + IDCT + clip + store           thread / 8x8 block
  *   k_dec_alpha     alpha run decode                        thread / slice
  *   k_pack          planes -> caller format                 thread / sample unit
@@ -893,7 +893,129 @@ __device__ __forceinline__ int16_t* dec_coeff(const DecParams& P, int p, int li)
     return P.coeff[p] + ((size_t)li << P.coeff_shift[p]) * 64;
 }
 
-// grid.y = plane. Coefficients arrive zeroed (cudaMemsetAsync on the host).
+// Which 16-byte groups of a plane's coefficients were written: a 64-bit
+// word per octet of blocks. With 8 or more blocks, scan position i of
+// block b is in group i * (blocks / 8) + b / 8, so word b / 8 has bit i
+// for it; with fewer (one word), bit = group.
+struct GroupMask {
+    int octet_shift;   // log2(blocks / 8), or -1 for fewer than 8 blocks
+    __device__ __forceinline__ explicit GroupMask(int blocks)
+        : octet_shift(blocks >= 8 ? __ffs(blocks >> 3) - 1 : -1) {}
+    __device__ __forceinline__ int words(int blocks) const { return blocks >= 8 ? blocks >> 3 : 1; }
+    __device__ __forceinline__ void locate(uint32_t g, int* word, int* bit) const
+    {
+        if (octet_shift >= 0) {
+            *word = (int)(g & ((1u << octet_shift) - 1));
+            *bit = (int)(g >> octet_shift);
+        } else {
+            *word = 0;
+            *bit = (int)g;
+        }
+    }
+};
+
+// Writes a plane's coefficients in rising positions, 8 at a time: the
+// group of 8 being filled is kept in registers and stored with one 16-byte
+// store when a later position is written. Groups with no coefficient are
+// not written at all (that cost clean content up to 14% in zero stores);
+// the mask (GroupMask) tells the IDCT which groups hold data, and it reads
+// zeros for the others. out is 16-byte aligned.
+struct CoeffWriter {
+    int16_t* out;
+    GroupMask gm;
+    uint32_t group = 0;           // position / 8 of the group in lo, hi
+    unsigned long long lo = 0, hi = 0;
+    unsigned long long m[4] = { 0, 0, 0, 0 };   // GroupMask words
+
+    __device__ __forceinline__ CoeffWriter(int16_t* o, int blocks) : out(o), gm(blocks) {}
+    __device__ __forceinline__ void flush()
+    {
+        store16(out + group * 8, make_uint4((uint32_t)lo, (uint32_t)(lo >> 32), (uint32_t)hi,
+                                            (uint32_t)(hi >> 32)));
+        int word, bit;
+        gm.locate(group, &word, &bit);
+        const unsigned long long b = 1ull << bit;
+        m[0] |= word == 0 ? b : 0;
+        m[1] |= word == 1 ? b : 0;
+        m[2] |= word == 2 ? b : 0;
+        m[3] |= word == 3 ? b : 0;
+        lo = hi = 0;
+    }
+    __device__ __forceinline__ void put(uint32_t pos, int v)
+    {
+        const uint32_t g = pos >> 3;
+        if (g != group) {
+            flush();
+            group = g;
+        }
+        const unsigned long long bits = (unsigned long long)(uint16_t)v << (16 * (pos & 3));
+        if (pos & 4) hi |= bits;
+        else lo |= bits;
+    }
+};
+
+// Stores a plane's GroupMask words (4 per slice and plane).
+__device__ __forceinline__ void store_mask(unsigned long long* dst, const unsigned long long* m, int words)
+{
+    for (int k = 0; k < words; k++) dst[k] = m[k];
+}
+
+// decode_slice_plane for the GPU, into coded order: coefficient i of the
+// scan in block b goes to out[i * blocks + b], the decoder's running
+// position. Each thread then writes its plane from front to back, zeros
+// included, in whole 16-byte groups (CoeffWriter), so no clearing is
+// needed and DRAM sees whole sectors. The block-major layout of the CPU
+// decoder (out[b * 64 + scan[i]], cleared first) scattered 2-byte stores
+// 128 bytes apart; once several frames' coefficients outgrew the L2 cache
+// they went to DRAM as partial sectors.
+// mask receives the plane's GroupMask words (CoeffWriter).
+__device__ bool dec_plane_coded(const uint8_t* buf, int size, int16_t* out, int blocks, bool chroma,
+                                unsigned long long* mask)
+{
+    const uint32_t total = 64u * (uint32_t)blocks;
+    CoeffWriter w(out, blocks);
+    const int words = w.gm.words(blocks);
+    if (chroma && size <= 0) {   // empty chroma scans simulate greyscale
+        store_mask(mask, w.m, words);
+        return true;
+    }
+    BitReader br;
+    br.init(buf, (uint32_t)size);
+
+    uint32_t code;
+    if (!decode_codeword(br, FIRST_DC_CB, &code)) return false;
+    int16_t prev_dc = (int16_t)((int)(code >> 1) ^ -(int)(code & 1));
+    w.put(0, prev_dc);
+    code = 5;
+    int sign = 0;
+    for (int i = 1; i < blocks; i++) {
+        if (!decode_codeword(br, dc_codebook((int)(code < 6u ? code : 6u)), &code)) return false;
+        if (code) sign ^= -(int)(code & 1);
+        else sign = 0;
+        prev_dc = (int16_t)((uint32_t)(int)prev_dc + ((((code + 1) >> 1) ^ (uint32_t)sign) - (uint32_t)sign));
+        w.put((uint32_t)i, prev_dc);
+    }
+
+    uint32_t run = 4, level = 2;
+    for (uint32_t pos = (uint32_t)blocks - 1;;) {
+        int left_bits = br.left();
+        if (left_bits <= 0 || (left_bits < 32 && !(br.show32() >> (32 - left_bits)))) break;
+        if (!decode_codeword(br, run_to_cb((int)(run < 15u ? run : 15u)), &run)) return false;
+        pos += run + 1;
+        if (pos >= total) return false;
+        int s;
+        if (!decode_codeword_t<true>(br, lev_to_cb((int)(level < 9u ? level : 9u)), &level, &s)) return false;
+        level += 1;
+        w.put(pos, (int)((level ^ (uint32_t)s) - (uint32_t)s));
+    }
+    w.flush();
+    store_mask(mask, w.m, words);
+    return true;
+}
+
+// grid.y = plane. Writes each decoded plane's nonzero groups of
+// coefficients in coded order and their mask (dec_plane_coded), so the
+// buffer needs no clearing.
 __global__ void k_dec_entropy(DecParams P)
 {
     const int li = (int)thread_index();
@@ -913,8 +1035,8 @@ __global__ void k_dec_entropy(DecParams P)
     const uint8_t* data = buf + sh.hdr_size;
     for (int k = 0; k < p; k++) data += sh.size[k];
     const int nb = s.mbs * dec_bpm(P, p);
-    bool ok = decode_slice_plane(data, sh.size[p], dec_coeff(P, p, li), nb, P.tables + TAB_SCAN,
-                                 p > 0);
+    bool ok = dec_plane_coded(data, sh.size[p], dec_coeff(P, p, li), nb, p > 0,
+                              P.coeff_mask + ((size_t)si * 3 + p) * 4);
     *st = ok ? 1 : 0;
     if (!ok) atomicOr(P.errors, 1);
 }
@@ -941,9 +1063,23 @@ __global__ void k_dec_idct(DecParams P)
     const int bpm = dec_bpm(P, p);
     if (b >= s.mbs * bpm || !planes_ok(P, si, p)) return;
     const bool chroma = p > 0;
-    const int16_t* src = dec_coeff(P, p, li) + (size_t)b * 64;
+    // Coded order (dec_plane_coded): coefficient k of block b is at scan
+    // position iscan[k], so the lanes of a warp (consecutive blocks) read
+    // consecutive coefficients.
+    // Groups the entropy decoder did not write (GroupMask) are zero.
+    const int nb = s.mbs * bpm;
+    const int16_t* src = dec_coeff(P, p, li);
+    const GroupMask gm(nb);
+    const bool wide = gm.octet_shift >= 0;
+    const unsigned long long m = __ldg(P.coeff_mask + ((size_t)si * 3 + p) * 4 + (wide ? b >> 3 : 0));
+    const uint8_t* iscan = P.tables + TAB_ISCAN;
     int16_t blk[64];
-    for (int r = 0; r < 8; r++) unpack8(load16(src + 8 * r), blk + 8 * r);
+    PR_UNROLL
+    for (int k = 0; k < 64; k++) {
+        const int i = (int)pr_ldg(iscan + k), pos = i * nb + b;
+        const int bit = wide ? i : pos >> 3;
+        blk[k] = (m >> bit) & 1 ? __ldg(src + pos) : (int16_t)0;
+    }
     idct_put_block(blk, P.tables + (chroma ? TAB_CHROMA : TAB_LUMA), P.qscale[si], P.precision);
     int dx, dy;
     block_offset(bpm, chroma, b % bpm, &dx, &dy);
