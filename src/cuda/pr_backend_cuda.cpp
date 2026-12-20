@@ -506,7 +506,7 @@ public:
         const EncGeom& g = cfg_.g;
         const size_t ns = (size_t)g.total_slices;
         std::vector<SliceGeom> slices = build_slices(g);
-        uint8_t tables[gpu::TAB_BYTES];
+        uint8_t tables[gpu::TAB_BYTES] = {};
         std::memcpy(tables + gpu::TAB_SCAN, cfg_.scan, 64);
         std::memcpy(tables + gpu::TAB_LUMA, cfg_.luma_mat, 64);
         std::memcpy(tables + gpu::TAB_CHROMA, cfg_.chroma_mat, 64);
@@ -893,10 +893,6 @@ public:
     int init()
     {
         CK(cudaSetDevice(device_));
-        int l2 = 0;
-        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device_) != cudaSuccess) l2 = 0;
-        cudaGetLastError();
-        l2_bytes_ = l2 > 0 ? (size_t)l2 : 0;
         slots_.resize(kMaxQueueDepth);
         return slot(0) ? NVPRORES_OK : last_slot_error_;
     }
@@ -907,7 +903,7 @@ public:
         CK(cudaSetDevice(device_));
         Slot* S = slot(0);   // the API layer calls this only with nothing queued
         if (!S) return last_slot_error_;
-        TRY(prepare(*S, pkt, size, lay, prec, out, out_device, 1));
+        TRY(prepare(*S, pkt, size, lay, prec, out, out_device));
         return complete(*S);
     }
 
@@ -921,7 +917,7 @@ public:
         const int i = next_ % depth;
         Slot* S = slot(i);
         if (!S) return last_slot_error_;
-        TRY(prepare(*S, pkt, size, lay, prec, out, out_device, depth));
+        TRY(prepare(*S, pkt, size, lay, prec, out, out_device));
         queue_.push_back(i);
         next_ = (i + 1) % depth;
         return NVPRORES_OK;
@@ -953,7 +949,7 @@ private:
         Stream lane;   // the second chunk lane (overlapped chunks)
         cudaEvent_t done = nullptr;
         cudaEvent_t fork = nullptr, join = nullptr;
-        DevBuf tables, errors, packet, slices, qscale, status;
+        DevBuf tables, errors, packet, slices, qscale, status, coeff_mask;
         DevBuf coeff[3], planes[4];
         PinnedBuf tables_host, errors_host, slices_host, packet_host;
         size_t plane_bytes[4] = { 0, 0, 0, 0 };
@@ -997,7 +993,7 @@ private:
     // Queues the whole frame on the slot's stream, up to its completion
     // event. The slot's previous frame has completed.
     int prepare(Slot& S, const uint8_t* pkt, size_t size, const DecLayout& lay, int prec,
-                const ImageDesc& out, bool out_device, int depth)
+                const ImageDesc& out, bool out_device)
     {
         cudaStream_t s = S.stream.get();
         const int w = lay.width, h = lay.height;
@@ -1027,19 +1023,17 @@ private:
         }
         bool ok = S.packet.ensure(size) && S.slices.ensure(ns * sizeof(DecSlice)) &&
                   S.slices_host.ensure(ns * sizeof(DecSlice)) && S.qscale.ensure(ns * sizeof(int)) &&
-                  S.status.ensure(ns * 3);
-        size_t slice_bytes = 0;
-        for (int p = 0; p < 3; p++) slice_bytes += (((size_t)1 << coeff_shift[p]) * 64) * sizeof(int16_t);
-        const size_t chunk = ns ? chunk_slices(ns, slice_bytes, depth) : 0;
+                  S.status.ensure(ns * 3) && S.coeff_mask.ensure(ns * 3 * 4 * sizeof(unsigned long long));
+        const size_t chunk = ns ? chunk_slices(ns) : 0;
         // A frame in several chunks runs them on two lanes, each with its
         // own buffer: one lane's entropy decoder (latency-bound, most of
-        // the GPU idle) overlaps the other's memset, entropy decoder and
-        // IDCT. A whole frame keeps one lane. (Clearing the coefficients in
-        // the IDCT, after reading them, instead of the memsets was tried:
-        // 2160p HQ with 3 frames in flight 568 -> 324 fps.)
+        // the GPU idle) overlaps the other's entropy decoder and IDCT. A
+        // whole frame keeps one lane.
         const int lanes = chunk < ns ? lanes_ : 1;
+        // Whole frames: at 2160p 33 MB a frame in flight for 4:2:2, 50 MB
+        // for 4:4:4.
         for (int p = 0; ok && p < 3; p++)
-            ok = S.coeff[p].ensure((size_t)lanes * chunk * MAX_SLICE_BLOCKS * 64 * sizeof(int16_t));
+            ok = S.coeff[p].ensure(((size_t)lanes * chunk << coeff_shift[p]) * 64 * sizeof(int16_t));
         if (!ok) return NVPRORES_ERR_OUT_OF_MEMORY;
         const bool direct = direct_ && fmt_planar(out.format) && fmt_planar_bits(out.format) == prec &&
                             (alpha || !fmt_alpha(out.format));
@@ -1052,6 +1046,7 @@ private:
         std::memcpy(tables + gpu::TAB_SCAN, lay.scan, 64);
         std::memcpy(tables + gpu::TAB_LUMA, lay.qmat_luma, 64);
         std::memcpy(tables + gpu::TAB_CHROMA, lay.qmat_chroma, 64);
+        for (int i = 0; i < 64; i++) tables[gpu::TAB_ISCAN + lay.scan[i]] = (uint8_t)i;
         if (ns) std::memcpy(S.slices_host.as<void>(), lay.slices.data(), ns * sizeof(DecSlice));
         TRY(upload_bytes(S.packet.as<void>(), pkt, size, S.packet_host, s));
 
@@ -1081,6 +1076,7 @@ private:
         }
         P.qscale = S.qscale.as<int>();
         P.status = S.status.as<uint8_t>();
+        P.coeff_mask = S.coeff_mask.as<unsigned long long>();
         P.errors = S.errors.as<int>();
 
         // Host output is packed into the staging image inside the graph; a
@@ -1111,10 +1107,7 @@ private:
                 C.slice_count = (int)std::min(chunk, ns - first);
                 for (int p = 0; p < 3; p++)
                     C.coeff[p] += ((size_t)l * chunk << coeff_shift[p]) * 64;
-                // The entropy decoder only writes non-zero coefficients.
-                for (int p = 0; p < 3; p++)
-                    CK(cudaMemsetAsync(C.coeff[p], 0,
-                                       ((size_t)C.slice_count << coeff_shift[p]) * 64 * sizeof(int16_t), ln));
+                // No clearing: the IDCT reads only the groups the entropy decoder wrote.
                 gpu::launch_decode_entropy(C, ln);
                 gpu::launch_decode_idct(C, ln);
             }
@@ -1169,34 +1162,25 @@ private:
         return *S.errors_host.as<int>() ? NVPRORES_ERR_SLICE_ERRORS : NVPRORES_OK;
     }
 
-    // Slices per chunk of the entropy decoder and IDCT. Coefficients are
-    // zeroed, scattered into by 2-byte stores, and read once; with several
-    // frames in flight their whole-frame buffers (33 MB at 2160p, 4:2:2)
-    // do not fit the L2 cache together, and the stores then go to DRAM as
-    // partial sectors: an entropy decode that took 0.8 ms alone took 6 ms.
-    // A frame is split into the fewest equal chunks whose buffers, one per
-    // frame in flight, fit the cache (a little over, as the frames are
-    // not all in this phase at once), and one buffer of the chunk's size
-    // serves all its chunks. More chunks cost a serial entropy decode
-    // each: 2160p took 3% more time in four than in two.
-    // A frame in chunks runs on two lanes (lanes_), each with a buffer of
-    // half the size, so the cache holds the same amount.
-    // NVPRORES_CUDA_DECODE_CHUNK_SLICES sets the chunk size (0: whole frame),
-    // the size of each lane's buffer.
-    size_t chunk_slices(size_t ns, size_t bytes_per_slice, int depth) const
+    // Slices per chunk of the entropy decoder and IDCT: the whole frame.
+    // The entropy decoder is latency-bound (its time is its longest
+    // slice's chain of codewords, however few slices it decodes), so every
+    // chunk costs a full entropy decode, while whole frames in flight run
+    // their entropy decoders side by side. Chunks sized to fit the L2
+    // cache were needed while coefficients were scattered by 2-byte
+    // stores, which went to DRAM as partial sectors; they are now written
+    // in whole 16-byte groups (dec_plane_coded). Noisy 2160p HQ, 3 frames
+    // in flight: chunks 941 fps, whole frames 1150.
+    // NVPRORES_CUDA_DECODE_CHUNK_SLICES sets the chunk size (0: whole
+    // frame), the size of each lane's buffer; the tests use it to cover
+    // chunks and lanes.
+    static size_t chunk_slices(size_t ns)
     {
         if (const char* e = std::getenv("NVPRORES_CUDA_DECODE_CHUNK_SLICES")) {
             const long long n = std::atoll(e);
             return n > 0 ? std::min<size_t>((size_t)n, ns) : ns;
         }
-        if (!l2_bytes_) return ns;
-        const size_t budget = l2_bytes_ / 10 * 11 / (size_t)std::max(depth, 1);
-        const size_t chunks = (ns * bytes_per_slice + budget - 1) / budget;
-        if (chunks <= 1) return ns;
-        size_t n = (ns + chunks - 1) / chunks;
-        n = (n + (size_t)lanes_ - 1) / (size_t)lanes_;
-        n = std::max<size_t>((n + 127) & ~(size_t)127, 256);   // whole thread blocks
-        return std::min(n, ns);
+        return ns;
     }
 
     // Chunk lanes: NVPRORES_CUDA_DECODE_LANES=1 runs the chunks one after
@@ -1208,7 +1192,6 @@ private:
     }
 
     int device_;
-    size_t l2_bytes_ = 0;
     const int lanes_ = decode_lanes();
     const bool direct_ = direct_enabled();
     std::vector<std::unique_ptr<Slot>> slots_;

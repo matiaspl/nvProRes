@@ -291,6 +291,20 @@ Benchmarking and tooling:
     decoded planes out directly, without the pack kernel, is still open.
     Open: chunks run their entropy decoders one after the other, and
     overlapping them (two buffers) might recover the 1-2% clean 2160p lost.
+    Superseded by item 35: frames are no longer split by default.
+35. [x] **Decoder coefficients in coded order** (2026-12-19). The chunks
+    of item 34 each paid a full entropy decode (latency-bound: 0.93 ms a
+    chunk, 4-6 chunks a 2160p frame). The cause was the store pattern, not
+    the buffer size: coefficients stored block by block hit a new sector
+    with every 2-byte store. Now the GPU stores them in coded order (scan
+    position i of block b at i * blocks + b), 8 to a 16-byte store,
+    skips groups with no coefficient and records the written groups in a
+    mask the IDCT reads (no memset). Whole frames in flight decode side by
+    side. Library noisy 2160p HQ into device memory, 3 in flight, 706 →
+    1152 fps; FFmpeg into CUDA frames 466-504 → 688-694; noisy 4444 + alpha
+    204 → 385 (library); clean 1080p one frame at a time 4.5% slower
+    ([benchmark](benchmarks/2026-12-19-rtx4000ada-decoder-coded-order.md)).
+    Next for 4444 + alpha: the alpha decoder, one thread per slice.
 
 ## 4K encode and decode performance plan
 

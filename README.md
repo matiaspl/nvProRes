@@ -155,6 +155,12 @@ Point-in-time measurements, each tied to a commit and a machine:
   pages slow 1080p uploads: glibc then returns freed frame memory to the
   kernel and faults it in again every frame (1,329 faults per frame
   against 9)
+- [2026-12-19, RTX 4000 Ada, decoder coded order](docs/benchmarks/2026-12-19-rtx4000ada-decoder-coded-order.md):
+  decoder coefficients stored in coded order, in whole 16-byte groups and
+  without clearing, so whole 2160p frames decode side by side instead of
+  in L2-sized chunks; FFmpeg decode of noisy 2160p HQ into CUDA frames
+  466-504 → 688-694 fps, library noisy 2160p 4444 decode 3 in flight
+  204 → 385 fps; clean 1080p one frame at a time 4.5% slower
 
 Latest results: a [full `gpu_bench.sh` run](docs/benchmarks/2026-12-13-rtx4000ada-main.md)
 of `1c43f2a`, RTX 4000 Ada, FFmpeg 9.1 on 4 vCPUs (AMD EPYC 9474F), raw
@@ -612,13 +618,19 @@ which happens on noisy 10-bit content. This library reproduces the C version.
   sign is taken with its level. Noisy 1080p HQ 714 → 410 µs per frame
   ([benchmark](docs/benchmarks/2026-12-08-rtx4000ada-decoder-latency.md)).
   Decoding the slices longest first was measured and does not help.
-- **Decoder coefficients in chunks.** The coefficient buffer is zeroed,
-  scattered into and read once per frame, 33 MB at 2160p; with 3 frames in
-  flight those do not fit the L2 cache, and the entropy decode that took
-  0.8 ms alone took 6 ms. A frame is decoded in the fewest equal chunks of slices whose
-  buffers, one per frame in flight, fit the cache, one buffer serving all
-  chunks of a slot: noisy 2160p HQ 165 → 247 fps. Frames that fit are
-  not split. `NVPRORES_CUDA_DECODE_CHUNK_SLICES` sets the size by hand.
+- **Decoder coefficients in coded order.** The GPU's entropy decoder
+  stores scan position i of block b at `i * blocks + b`, the position it
+  is counting, so a thread writes its plane from front to back, 8
+  coefficients to a 16-byte store. Groups with no coefficient are not
+  written; a mask of written groups (a 64-bit word per octet of blocks)
+  tells the IDCT, which reads zero for the rest, so the buffer is never
+  cleared. Stored block by block (the CPU decoder's layout), each 2-byte
+  store hit another sector, and once several frames' coefficients outgrew
+  the L2 cache they went to DRAM as partial sectors: 2160p had to be
+  decoded in L2-sized chunks, each costing a full entropy decode. Now
+  whole frames in flight decode side by side: noisy 2160p HQ into CUDA
+  frames 466-504 → 688-694 fps. `NVPRORES_CUDA_DECODE_CHUNK_SLICES` still
+  splits frames by hand.
 - **Known performance limits**, from the hardware profile:
   - the overquant and profile-range estimates (`k_est_work`,
     `k_est_planes`) are still most of a frame's GPU time (1080p HQ:
@@ -626,10 +638,12 @@ which happens on noisy 10-bit content. This library reproduces the C version.
     content goes to q = 127 and 128) each costs a full plane walk;
   - row offsets are a single-thread prefix sum over macroblock rows;
   - entropy decode is one thread per slice plane (0.41 ms of a noisy 1080p
-    frame, 0.47 ms of a clean one, against 0.08 ms for the IDCT): the kernel
+    frame, 0.45 ms of a clean one, against 0.06 ms for the IDCT): the kernel
     takes as long as its slowest slice's chain of codewords, about 70
     instructions each with 21 of 32 lanes active. Frames in flight hide it,
     but one frame at a time is latency-bound;
+  - the alpha decoder is one thread per slice, and with the DCT planes
+    faster it is much of a noisy 4444 + alpha frame's decode;
   - synchronous calls (`nvprores_encode`, `nvprores_decode`) wait for
     their frame, so consecutive frames overlap only through
     submit/retrieve.
