@@ -1,5 +1,6 @@
 /*
- * ProRes decoder using nvProRes (CUDA, with CPU fallback).
+ * ProRes decoder using nvProRes on a CUDA device. Without one it fails to
+ * open: FFmpeg's own prores is the CPU decoder.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
@@ -40,9 +41,7 @@
 
 typedef struct NvProResDecContext {
     const AVClass* class;
-    int backend;
     int device;
-    int threads;
     int depth;
     NvProResDecoder* dec;
     int precision;
@@ -62,7 +61,7 @@ typedef struct NvProResDecContext {
 #if CONFIG_CUDA
 /* Whether the caller's CUDA device (-hwaccel cuda) can take the decoded
  * frames: the library works in the device's primary context. Picks that
- * device and the CUDA backend. */
+ * device. */
 static int cuda_device_usable(AVCodecContext* avctx)
 {
     NvProResDecContext* s = avctx->priv_data;
@@ -83,9 +82,7 @@ static int cuda_device_usable(AVCodecContext* avctx)
                "decoding to host frames\n");
         return 0;
     }
-    if (s->backend == NVPRORES_BACKEND_CPU) return 0;
     s->device = (int)hw->internal->cuda_device;
-    s->backend = NVPRORES_BACKEND_CUDA;
     return 1;
 }
 
@@ -165,7 +162,7 @@ static av_cold int nvpr_decode_init(AVCodecContext* avctx)
 #if CONFIG_CUDA
     s->cuda = cuda_device_usable(avctx);
 #endif
-    s->dec = nvprores_decoder_create(s->backend, s->device, s->threads, &err);
+    s->dec = nvprores_decoder_create(NVPRORES_BACKEND_CUDA, s->device, 0, &err);
     if (!s->dec) {
         av_log(avctx, AV_LOG_ERROR, "nvprores: %s\n", nvprores_error_string(err));
         return err == NVPRORES_ERR_OUT_OF_MEMORY ? AVERROR(ENOMEM) : AVERROR_EXTERNAL;
@@ -186,8 +183,7 @@ static av_cold int nvpr_decode_init(AVCodecContext* avctx)
         if (!s->fifo[i].frame || !s->fifo[i].pkt) return AVERROR(ENOMEM);
     }
     avctx->bits_per_raw_sample = s->precision;
-    av_log(avctx, AV_LOG_VERBOSE, "nvprores: %s backend\n",
-           nvprores_backend_name(nvprores_decoder_backend(s->dec)));
+    av_log(avctx, AV_LOG_VERBOSE, "nvprores: CUDA device %d\n", s->device);
     return 0;
 }
 
@@ -348,14 +344,7 @@ static av_cold int nvpr_decode_close(AVCodecContext* avctx)
 #define OFFSET(x) offsetof(NvProResDecContext, x)
 #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
 static const AVOption options[] = {
-    { "backend", "where to decode", OFFSET(backend), AV_OPT_TYPE_INT, { .i64 = NVPRORES_BACKEND_AUTO },
-      NVPRORES_BACKEND_AUTO, NVPRORES_BACKEND_CUDA, VD, .unit = "backend" },
-    { "auto", "CUDA if a device is present, else CPU", 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_AUTO }, 0, 0, VD, .unit = "backend" },
-    { "cpu", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CPU }, 0, 0, VD, .unit = "backend" },
-    { "cuda", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CUDA }, 0, 0, VD, .unit = "backend" },
     { "gpu", "CUDA device index", OFFSET(device), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 64, VD },
-    { "cpu_threads", "CPU backend threads (0 = all cores)", OFFSET(threads), AV_OPT_TYPE_INT,
-      { .i64 = 0 }, 0, 256, VD },
     { "frames_in_flight", "frames decoded at once (output is delayed by as many)", OFFSET(depth),
       AV_OPT_TYPE_INT, { .i64 = 3 }, 1, 8, VD },
     { NULL }

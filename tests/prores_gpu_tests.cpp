@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
- * CPU versus CUDA backend verification and benchmark.
+ * CUDA backend verification against the CPU backend, and CUDA benchmark.
  *
  *   prores_gpu_tests verify [--quick]   every case must give identical
  *                                       packets (encode) and samples (decode)
@@ -736,7 +736,9 @@ int bench(int w, int h, int frames, int fmt)
     std::printf("bench %dx%d %s %s, %d frames\n", w, h, fmt_name(fmt), alpha ? "4444" : "HQ", frames);
     std::vector<Image> imgs;
     for (int f = 0; f < 4; f++) imgs.push_back(make_image(fmt, w, h, f));
-    for (int backend : { NVPRORES_BACKEND_CPU, NVPRORES_BACKEND_CUDA }) {
+    // CUDA only: the CPU backend is a test reference, and the comparison that
+    // matters, against FFmpeg's own codecs, is gpu_bench.sh's.
+    for (int backend : { NVPRORES_BACKEND_CUDA }) {
         if (backend == NVPRORES_BACKEND_CUDA && nvprores_cuda_device_count() <= 0) {
             std::printf("  cuda: no device\n");
             continue;

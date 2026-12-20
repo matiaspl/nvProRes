@@ -3,18 +3,19 @@
 #
 # Check prores_cuda inside an FFmpeg built with apply.sh against FFmpeg's own
 # ProRes codecs, run by the same binary:
-#   encode  prores_cuda (each backend) == prores_ks, packet for packet
-#   decode  prores_cuda (each backend) == prores -cpuflags 0, sample for
-#           sample, with the same reported pixel format and colour tags
+#   encode  prores_cuda == prores_ks, packet for packet
+#   decode  prores_cuda == prores -cpuflags 0, sample for sample, with the
+#           same reported pixel format and colour tags
+# and the CUDA-frame paths (hwupload, -hwaccel cuda, GPU-only transcode).
+# Needs a CUDA device: prores_cuda has no CPU fallback.
 #
-#   ffmpeg/test_wrapper.sh /path/to/ffmpeg [backends, default "cpu cuda"]
+#   ffmpeg/test_wrapper.sh /path/to/ffmpeg
 #
 # The reference is FFmpeg 9.1, the latest release. Sources go through FFmpeg's
 # format negotiation (8-bit, 12-bit, 4:2:0 inputs), so this also checks that
 # both encoders are handed the same frames.
 set -u
-ff=${1:?usage: $0 /path/to/ffmpeg [backends]}
-backends=${2:-cpu cuda}
+ff=${1:?usage: $0 /path/to/ffmpeg}
 work=$(mktemp -d "${TMPDIR:-/tmp}/nvprores_wrapper.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 pass=0 fail=0
@@ -30,21 +31,18 @@ run() {
     $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_ks $opts "$work/ks.mov" ||
         { echo "FAIL $name: prores_ks"; fail=$((fail+1)); return; }
     ref=$(pkts "$work/ks.mov")
-    for be in $backends; do
-        if ! $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_cuda -backend "$be" \
-                $opts $nvopts "$work/nv.mov"; then
-            echo "  $be: encode failed"; ok=0; continue
-        fi
-        [ "$(pkts "$work/nv.mov")" = "$ref" ] || { echo "  $be: packets differ from prores_ks"; ok=0; }
-    done
+    if ! $ff -v error -y -f lavfi -i "$src" -frames:v "$frames" -c:v prores_cuda \
+            $opts $nvopts "$work/nv.mov"; then
+        echo "  encode failed"; ok=0
+    elif [ "$(pkts "$work/nv.mov")" != "$ref" ]; then
+        echo "  packets differ from prores_ks"; ok=0
+    fi
     refpix=$(pix "$work/ks.mov" "-cpuflags 0")
     reftags=$(tags "$work/ks.mov" "-cpuflags 0")
-    for be in $backends; do
-        [ "$(pix "$work/ks.mov" "-c:v prores_cuda -backend $be")" = "$refpix" ] ||
-            { echo "  $be: decoded samples differ"; ok=0; }
-        t=$(tags "$work/ks.mov" "-c:v prores_cuda -backend $be")
-        [ "$t" = "$reftags" ] || { echo "  $be: stream '$t' vs '$reftags'"; ok=0; }
-    done
+    [ "$(pix "$work/ks.mov" "-c:v prores_cuda")" = "$refpix" ] ||
+        { echo "  decoded samples differ"; ok=0; }
+    t=$(tags "$work/ks.mov" "-c:v prores_cuda")
+    [ "$t" = "$reftags" ] || { echo "  stream '$t' vs '$reftags'"; ok=0; }
     if [ $ok = 1 ]; then echo "ok   $name ($reftags)"; pass=$((pass+1)); else echo "FAIL $name"; fail=$((fail+1)); fi
 }
 
@@ -111,37 +109,34 @@ run_transcode() {   # NAME LAVFI_SOURCE FRAMES "encoder options"
         echo "FAIL $name (GPU transcode)"; fail=$((fail+1))
     fi
 }
-case " $backends " in
-*" cuda "*)
-    if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
-       $ff -v error -init_hw_device cuda=cu:0 -f lavfi -i testsrc2 -frames:v 1 -f null - 2>/dev/null; then
-        # the upload format is named: left to itself FFmpeg may pick
-        # yuv422p16, which the encoder does not take. p210 holds the 10-bit
-        # samples exactly; FFmpeg's conversion to p216 does not.
-        run_hw hw_422     "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 12 "-profile:v hq"
-        run_hw hw_422_d1  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 6 "-profile:v hq -frames_in_flight 1"
-        run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
-        run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
-        run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"
-        run_hw hw_xq_a8   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff,format=yuva444p10le" 6 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
-        run_hwdec hwdec_422   "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq" yuv422p10le
-        run_hwdec hwdec_tff   "testsrc2=s=720x486:r=25,format=yuv422p10le,$N,setfield=tff" 6 "-profile:v lt -flags +ildct" yuv422p10le
-        run_hwdec hwdec_4444a "testsrc2=s=640x360:r=25,format=yuva444p10le,$N" 6 "-profile:v 4444" yuva444p12le
-        run_hwdec hwdec_4444  "testsrc2=s=640x360:r=25,format=yuv444p10le,$N" 6 "-profile:v 4444" yuv444p12le
-        run_hwdec hwdec_d1    "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 5 "-profile:v hq" yuv422p10le "-frames_in_flight 1"
-        run_transcode tc_422  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq"
-        # without the primary context: host frames, with a warning
-        $ff -v error -y -f lavfi -i "testsrc2=s=320x240:r=25,format=yuv422p10le" -frames:v 2 -c:v prores_ks "$work/ks.mov"
-        if [ "$($ff -v error -init_hw_device cuda=cu:0 -hwaccel cuda -hwaccel_device cu -c:v prores_cuda \
-                -i "$work/ks.mov" -f rawvideo - 2>/dev/null | md5sum | cut -c1-32)" = "$(pix "$work/ks.mov" "-cpuflags 0")" ]; then
-            echo "ok   hwdec_no_primary (host frames)"; pass=$((pass+1))
-        else
-            echo "FAIL hwdec_no_primary"; fail=$((fail+1))
-        fi
+if $ff -hide_banner -filters 2>/dev/null | grep -q ' hwupload ' &&
+   $ff -v error -init_hw_device cuda=cu:0 -f lavfi -i testsrc2 -frames:v 1 -f null - 2>/dev/null; then
+    # the upload format is named: left to itself FFmpeg may pick
+    # yuv422p16, which the encoder does not take. p210 holds the 10-bit
+    # samples exactly; FFmpeg's conversion to p216 does not.
+    run_hw hw_422     "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 12 "-profile:v hq"
+    run_hw hw_422_d1  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=yuv422p10le" 6 "-profile:v hq -frames_in_flight 1"
+    run_hw hw_p210_720 "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N,format=p210le" 10 "-profile:v hq"
+    run_hw hw_p210    "testsrc2=s=720x576:r=25,format=yuv422p10le,$N,format=p210le" 6 "-profile:v hq -flags +ildct"
+    run_hw hw_4444a   "testsrc2=s=640x360:r=25,format=yuva444p10le,$N,format=yuva444p10le" 6 "-profile:v 4444"
+    run_hw hw_xq_a8   "testsrc2=s=720x486:r=25,format=yuva444p10le,$N,setfield=bff,format=yuva444p10le" 6 "-profile:v 4444xq -alpha_bits 8 -flags +ildct"
+    run_hwdec hwdec_422   "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq" yuv422p10le
+    run_hwdec hwdec_tff   "testsrc2=s=720x486:r=25,format=yuv422p10le,$N,setfield=tff" 6 "-profile:v lt -flags +ildct" yuv422p10le
+    run_hwdec hwdec_4444a "testsrc2=s=640x360:r=25,format=yuva444p10le,$N" 6 "-profile:v 4444" yuva444p12le
+    run_hwdec hwdec_4444  "testsrc2=s=640x360:r=25,format=yuv444p10le,$N" 6 "-profile:v 4444" yuv444p12le
+    run_hwdec hwdec_d1    "testsrc2=s=640x360:r=25,format=yuv422p10le,$N" 5 "-profile:v hq" yuv422p10le "-frames_in_flight 1"
+    run_transcode tc_422  "testsrc2=s=1280x720:r=25,format=yuv422p10le,$N" 12 "-profile:v hq"
+    # without the primary context: host frames, with a warning
+    $ff -v error -y -f lavfi -i "testsrc2=s=320x240:r=25,format=yuv422p10le" -frames:v 2 -c:v prores_ks "$work/ks.mov"
+    if [ "$($ff -v error -init_hw_device cuda=cu:0 -hwaccel cuda -hwaccel_device cu -c:v prores_cuda \
+            -i "$work/ks.mov" -f rawvideo - 2>/dev/null | md5sum | cut -c1-32)" = "$(pix "$work/ks.mov" "-cpuflags 0")" ]; then
+        echo "ok   hwdec_no_primary (host frames)"; pass=$((pass+1))
     else
-        echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
-    fi ;;
-esac
+        echo "FAIL hwdec_no_primary"; fail=$((fail+1))
+    fi
+else
+    echo "skip CUDA frames: this FFmpeg has no CUDA hwupload"
+fi
 
 echo "wrapper: $pass passed, $fail failed"
 [ $fail -eq 0 ]

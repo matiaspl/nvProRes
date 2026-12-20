@@ -1,11 +1,12 @@
 /*
- * ProRes encoder using nvProRes (CUDA, with CPU fallback).
+ * ProRes encoder using nvProRes on a CUDA device. Without one it fails to
+ * open: FFmpeg's own prores_ks is the CPU encoder.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Output is the stream prores_ks (FFmpeg 9.1, the latest release) produces
- * for the same options: the library is a port of prores_ks and both of its
- * backends are bit-exact with it.
+ * for the same options: the library is a port of prores_ks and is
+ * bit-exact with it.
  * Option names and defaults follow prores_ks; -q:v selects a fixed
  * quantiser exactly as there.
  *
@@ -49,9 +50,7 @@ typedef struct NvProResEncContext {
     int quant_mat;
     int alpha_bits;
     char* vendor;
-    int backend;
     int device;
-    int threads;
     int depth;
 
     int format;
@@ -121,9 +120,8 @@ static NvProResEncoder* get_encoder(AVCodecContext* avctx, int interlace, int* e
         }
         memcpy(p.vendor, s->vendor, 4);
     }
-    p.backend = s->memory == NVPRORES_MEMORY_DEVICE ? NVPRORES_BACKEND_CUDA : s->backend;
+    p.backend = NVPRORES_BACKEND_CUDA;
     p.device = s->device;
-    p.threads = s->threads;
     p.queue_depth = s->depth;
     s->enc[interlace] = nvprores_encoder_create(&p, s->format, err);
     if (!s->enc[interlace]) {
@@ -137,8 +135,7 @@ static NvProResEncoder* get_encoder(AVCodecContext* avctx, int interlace, int* e
         *err = map_error(*err);
         return NULL;
     }
-    av_log(avctx, AV_LOG_VERBOSE, "nvprores: %s backend, profile %d%s\n",
-           nvprores_backend_name(nvprores_encoder_backend(s->enc[interlace])),
+    av_log(avctx, AV_LOG_VERBOSE, "nvprores: profile %d%s\n",
            nvprores_encoder_profile(s->enc[interlace]),
            interlace ? (interlace == NVPRORES_INTERLACED_TFF ? ", tff" : ", bff") : "");
     return s->enc[interlace];
@@ -387,14 +384,7 @@ static const AVOption options[] = {
     { "hq", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_QMAT_HQ }, 0, 0, VE, .unit = "quant_mat" },
     { "default", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_QMAT_DEFAULT }, 0, 0, VE, .unit = "quant_mat" },
     { "alpha_bits", "bits for alpha plane", OFFSET(alpha_bits), AV_OPT_TYPE_INT, { .i64 = 16 }, 0, 16, VE },
-    { "backend", "where to encode", OFFSET(backend), AV_OPT_TYPE_INT, { .i64 = NVPRORES_BACKEND_AUTO },
-      NVPRORES_BACKEND_AUTO, NVPRORES_BACKEND_CUDA, VE, .unit = "backend" },
-    { "auto", "CUDA if a device is present, else CPU", 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_AUTO }, 0, 0, VE, .unit = "backend" },
-    { "cpu", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CPU }, 0, 0, VE, .unit = "backend" },
-    { "cuda", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = NVPRORES_BACKEND_CUDA }, 0, 0, VE, .unit = "backend" },
     { "gpu", "CUDA device index", OFFSET(device), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 64, VE },
-    { "cpu_threads", "CPU backend worker threads (0 = all cores)", OFFSET(threads),
-      AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 256, VE },
     { "frames_in_flight", "frames encoded at once, output is delayed by as many "
       "(0 = auto: 8 for CUDA frames, 3 for host frames)", OFFSET(depth),
       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 8, VE },

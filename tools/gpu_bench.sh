@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
-# Build, test and benchmark nvProRes on a CUDA machine against FFmpeg's own
-# ProRes codecs (prores_ks encoder, prores decoder), FFmpeg 9.1.
+# Build, test and benchmark nvProRes on a CUDA machine against FFmpeg's
+# prores_ks encoder, FFmpeg 9.1. Decoded samples are checked against
+# FFmpeg's prores decoder, which is not timed.
 #
 #   tools/gpu_bench.sh [workdir]        (default workdir: ./gpu_bench)
 #
@@ -14,7 +15,7 @@
 #   4. correctness: ctest, prores_gpu_tests verify (real GPU vs CPU),
 #      FFmpeg parity through the CUDA backend, ffmpeg/test_wrapper.sh
 #   5. speed: library API (prores_gpu_tests bench) and, inside one FFmpeg
-#      binary, prores_cuda against prores_ks / prores on the same frames,
+#      binary, prores_cuda against prores_ks on the same frames,
 #      with the GPU kernel time per frame of each case's prores_cuda encode
 #      and decode (an nsys trace) next to the wall time per frame
 # The summary is written to $workdir/report.txt.
@@ -29,9 +30,8 @@
 # GPU_BENCH_CASES="hq_1080 hq_1080_clean ..." runs only those FFmpeg cases;
 # GPU_BENCH_SKIP_CHECKS=1 skips the correctness stage; GPU_BENCH_NO_NSYS=1
 # skips the nsys passes (they also need `nsys`, from PATH or next to nvcc).
-# GPU_BENCH_SKIP_CPU=1 skips the timed runs of the CPU codecs (prores_ks,
-# FFmpeg's prores decoders, prores_cuda -backend cpu), which take most of a
-# noisy case's time and do not change with nvProRes's CUDA code; the
+# GPU_BENCH_SKIP_CPU=1 skips the timed run of prores_ks, which takes most
+# of a noisy case's time and do not change with nvProRes's CUDA code; the
 # prores_ks encode that the packet check compares against still runs.
 #
 # GPU_BENCH_DRY=1 runs everything without a GPU (the CUDA rows then fail);
@@ -184,7 +184,7 @@ check gpu_verify_est_threads env NVPRORES_CUDA_SERIAL_THREADS=1 "$build/prores_g
 check gpu_verify_est_warps env NVPRORES_CUDA_SERIAL_THREADS=1000000000 "$build/prores_gpu_tests" verify --quick
 check parity_cuda env FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
 check parity_cuda_chunks env NVPRORES_CUDA_DECODE_CHUNK_SLICES=2 FFMPEG="$ff" "$here/tests/ffmpeg_parity.sh" "$build/prorescli" -backend cuda
-check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff" "cpu cuda"
+check wrapper "$here/ffmpeg/test_wrapper.sh" "$ff"
 fi
 
 # ------------------------------------------------------------- 5. speed
@@ -303,13 +303,12 @@ secs() {   # secs ffmpeg-args... -> prints the wall time of a run of one frame
 pktsum() { $ff -v error -i "$1" -map 0:v -c copy -f rawvideo - | md5sum | cut -c1-12; }
 
 # FRAMES is the source's length. The fast runs (FFmpeg alone, prores_cuda,
-# the uploads, and the SIMD and CUDA decoders) read it LOOPS + 1 times
+# the uploads, and the decoder) read it LOOPS + 1 times
 # (-stream_loop), so they last seconds: each prores_cuda run starts with a
 # CUDA context (~0.16-0.24 s here), which in a run of under a second
 # understated its rate by up to half. That one-off cost is printed on its
-# own line. prores_ks and the CPU backend, which take seconds a frame on
-# noisy sources, stop after SLOW frames; the C decoders read the source
-# once. Decoders read prores_cuda's packets of the whole source, which are
+# own line. prores_ks, which takes seconds a frame on noisy sources, stops
+# after SLOW frames. The decoder reads prores_cuda's packets of the whole source, which are
 # byte-identical to prores_ks's (checked on the first SLOW frames).
 # cputime N ARGS...: timeit, or a note when GPU_BENCH_SKIP_CPU is set
 cputime() {
@@ -344,25 +343,24 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     say "   encode (raw frames in RAM -> packets, null output; $runs frames: the source read $((loops + 1)) times)"
     say "     FFmpeg alone (no encode)   $(timeit "$runs" $loop -c:v wrapped_avframe -f null -)  (reading and passing the frames)"
     say "     prores_ks (FFmpeg)         $(cputime "$slow" $in -frames:v "$slow" -c:v prores_ks $opts -f null -)  ($slow frames)"
-    say "     prores_cuda -backend cpu   $(cputime "$slow" $in -frames:v "$slow" -c:v prores_cuda -backend cpu $opts -f null -)  ($slow frames)"
-    say "     prores_cuda -backend cuda  $(timeit "$runs" $loop -c:v prores_cuda -backend cuda $opts -f null -)"
+    say "     prores_cuda                $(timeit "$runs" $loop -c:v prores_cuda $opts -f null -)"
     local enc_wall dec_wall
     enc_wall=$(wall_ms "$runs")
-    say "       ... -frames_in_flight 1  $(timeit "$runs" $loop -c:v prores_cuda -backend cuda -frames_in_flight 1 $opts -f null -)"
+    say "       ... -frames_in_flight 1  $(timeit "$runs" $loop -c:v prores_cuda -frames_in_flight 1 $opts -f null -)"
     if [ -n "$ff_cuda" ]; then
         # uploaded as they are: a conversion would add a swscale pass
         local hw="-init_hw_device cuda=cu:0,primary_ctx=1 -filter_hw_device cu -stream_loop $loops $raw -vf ${vf:+$vf,}format=$pix,hwupload"
         say "     FFmpeg alone + hwupload    $(timeit "$runs" $hw -c:v wrapped_avframe -f null -)  (reading and uploading, no encode)"
         say "     prores_cuda, CUDA frames   $(timeit "$runs" $hw -c:v prores_cuda $opts -f null -)  (includes hwupload)"
     fi
-    say "     GPU time of that encode:   $(gpu_ms "$frames" "$enc_wall" $in -c:v prores_cuda -backend cuda $opts -f null -)  (nsys, one pass over the source)"
-    say "     one-frame wall time (start-up, the frame, drain): FFmpeg alone $(secs $in -frames:v 1 -c:v wrapped_avframe -f null -), prores_cuda $(secs $in -frames:v 1 -c:v prores_cuda -backend cuda $opts -f null -)"
+    say "     GPU time of that encode:   $(gpu_ms "$frames" "$enc_wall" $in -c:v prores_cuda $opts -f null -)  (nsys, one pass over the source)"
+    say "     one-frame wall time (start-up, the frame, drain): FFmpeg alone $(secs $in -frames:v 1 -c:v wrapped_avframe -f null -), prores_cuda $(secs $in -frames:v 1 -c:v prores_cuda $opts -f null -)"
     local elog=$logs/bench-$name.log
     rm -f "$shm/ks.mov" "$shm/nv.mov" "$dec"
     $ff -v error -y $in -frames:v "$slow" -c:v prores_ks $opts "$shm/ks.mov" >"$elog" 2>&1
-    if ! $ff -v error -y $in -frames:v "$slow" -c:v prores_cuda -backend cuda $opts "$shm/nv.mov" >>"$elog" 2>&1 ||
+    if ! $ff -v error -y $in -frames:v "$slow" -c:v prores_cuda $opts "$shm/nv.mov" >>"$elog" 2>&1 ||
        [ ! -s "$shm/nv.mov" ]; then
-        say "     packets: not compared (prores_cuda -backend cuda encode failed, see $elog)"
+        say "     packets: not compared (prores_cuda encode failed, see $elog)"
     elif [ "$(pktsum "$shm/ks.mov" 2>>"$elog")" = "$(pktsum "$shm/nv.mov" 2>>"$elog")" ]; then
         say "     packets: identical ($(stat -c %s "$shm/ks.mov") bytes)"
     else
@@ -373,25 +371,22 @@ bench_ff() {   # NAME SIZE PIXFMT FRAMES SLOW LOOPS "encoder opts" [filter]
     # packets do not fit in /dev/shm next to the source on an 8 GB tmpfs).
     local dn=$frames dl=$loops
     rm -f "$shm/nv.mov"
-    if ! $ff -v error -y $in -c:v prores_cuda -backend cuda $opts "$dec" >>"$elog" 2>&1 || [ ! -s "$dec" ]; then
+    if ! $ff -v error -y $in -c:v prores_cuda $opts "$dec" >>"$elog" 2>&1 || [ ! -s "$dec" ]; then
         rm -f "$dec"
         mv "$shm/ks.mov" "$dec"
         dn=$slow
     fi
     rm -f "$src" "$shm/ks.mov"
-    say "   decode (packets -> $pix frames, null output; $((dn * (dl + 1))) frames, C decoders $dn)"
-    say "     prores (FFmpeg, SIMD)      $(cputime $((dn * (dl + 1))) -stream_loop "$dl" -i "$dec" -f null -)"
-    say "     prores -cpuflags 0 (C)     $(cputime "$dn" -cpuflags 0 -i "$dec" -f null -)"
-    say "     prores_cuda -backend cpu   $(cputime "$dn" -c:v prores_cuda -backend cpu -i "$dec" -f null -)"
-    say "     prores_cuda -backend cuda  $(timeit $((dn * (dl + 1))) -c:v prores_cuda -backend cuda -stream_loop "$dl" -i "$dec" -f null -)"
+    say "   decode (packets -> $pix frames, null output; $((dn * (dl + 1))) frames)"
+    say "     prores_cuda                $(timeit $((dn * (dl + 1))) -c:v prores_cuda -stream_loop "$dl" -i "$dec" -f null -)"
     dec_wall=$(wall_ms $((dn * (dl + 1))))
-    say "     GPU time of that decode:   $(gpu_ms "$dn" "$dec_wall" -c:v prores_cuda -backend cuda -i "$dec" -f null -)  (nsys, one pass over the packets)"
-    say "     one-frame wall time (start-up, the frame, drain): prores $(secs -i "$dec" -frames:v 1 -f null -), prores_cuda $(secs -c:v prores_cuda -backend cuda -i "$dec" -frames:v 1 -f null -)"
+    say "     GPU time of that decode:   $(gpu_ms "$dn" "$dec_wall" -c:v prores_cuda -i "$dec" -f null -)  (nsys, one pass over the packets)"
+    say "     one-frame wall time (start-up, the frame, drain): prores_cuda $(secs -c:v prores_cuda -i "$dec" -frames:v 1 -f null -)"
     rm -f "$dec"
 }
 
 say ""
-say "== speed: FFmpeg 9.1, prores_cuda vs FFmpeg's own codecs (same binary, same frames)"
+say "== speed: FFmpeg 9.1, prores_cuda vs prores_ks (same binary, same frames)"
 # Noisy sources (fresh noise on every pixel of every frame) are a worst case
 # for rate control: most slices miss the budget at the profile's top
 # quantiser and fall into the overquant search, which re-estimates the slice

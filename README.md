@@ -171,16 +171,16 @@ at its defaults: 3 frames in flight for host frames, 8 for CUDA frames
 (`-vf format=<source format>,hwupload`), 3 for decoding. Each run includes
 creating the CUDA context (0.2-0.3 s).
 
-| Case | FFmpeg alone | Encode: `prores_ks` | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD | CUDA |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1080p HQ, clean | 716 | 15.8 | 616 | 640 | 657 | 506 | 1237 |
-| 1080p HQ, noisy | 802 | 1.0 | 558 | 768 | 752 | 85.9 | 782 |
-| 1080p Proxy, noisy | 829 | 1.1 | 636 | 713 | 715 | 183 | 1152 |
-| 1080i HQ (TFF), noisy | 761 | 1.0 | 596 | 716 | 681 | 86.1 | 746 |
-| 2160p HQ, clean | 87.9 | 4.1 | 89.3 | 67.8 | 69.1 | 133 | 352 |
-| 2160p HQ, noisy | 97.8 | 0.3 | 76.2 | 71.8 | 70.5 | 21.4 | 171 |
-| 2160p 4444 + alpha, clean | 22.8 | 3.6 | 21.6 | 21.0 | 22.2 | 81.8 | 173 |
-| 2160p 4444 + alpha, noisy | 24.4 | 2.4 | 21.6 | 21.6 | 22.3 | 10.7 ¹ | 21.9 ¹ |
+| Case | FFmpeg alone | Encode: `prores_ks` | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1080p HQ, clean | 716 | 15.8 | 616 | 640 | 657 | 1237 |
+| 1080p HQ, noisy | 802 | 1.0 | 558 | 768 | 752 | 782 |
+| 1080p Proxy, noisy | 829 | 1.1 | 636 | 713 | 715 | 1152 |
+| 1080i HQ (TFF), noisy | 761 | 1.0 | 596 | 716 | 681 | 746 |
+| 2160p HQ, clean | 87.9 | 4.1 | 89.3 | 67.8 | 69.1 | 352 |
+| 2160p HQ, noisy | 97.8 | 0.3 | 76.2 | 71.8 | 70.5 | 171 |
+| 2160p 4444 + alpha, clean | 22.8 | 3.6 | 21.6 | 21.0 | 22.2 | 173 |
+| 2160p 4444 + alpha, noisy | 24.4 | 2.4 | 21.6 | 21.6 | 22.3 | 21.9 ¹ |
 
 ¹ Decoded from 30 frames' packets, looped (the whole source's do not fit
 in the host's `/dev/shm`).
@@ -197,15 +197,12 @@ work there. With `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`
 (`GPU_BENCH_HUGETLB=1`), which lifts that cap but slows 1080p uploads 2.3x,
 so it is not the default (why: plan item 30):
 
-| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: `prores` SIMD ² | CUDA |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2160p HQ, clean | 181 | 143 | 150 | 150 | 137 | 355 |
-| 2160p HQ, noisy | 183 | 116 | 165 | 159 | 21.5 | 178 |
-| 2160p 4444 + alpha, clean | 71.8 | 64.7 | 65.7 | 67.6 | 86.9 | 178 |
-| 2160p 4444 + alpha, noisy | 70.5 | 59.2 | 62.0 | 63.4 | 12.1 ¹ | 50.7 ¹ |
-
-² From the 2026-12-07 run: this run skipped the CPU codecs
-(`GPU_BENCH_SKIP_CPU=1`), which nvProRes does not change.
+| Case | FFmpeg alone | CUDA, host frames | CUDA, CUDA frames | FFmpeg + upload alone | Decode: CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2160p HQ, clean | 181 | 143 | 150 | 150 | 355 |
+| 2160p HQ, noisy | 183 | 116 | 165 | 159 | 178 |
+| 2160p 4444 + alpha, clean | 71.8 | 64.7 | 65.7 | 67.6 | 178 |
+| 2160p 4444 + alpha, noisy | 70.5 | 59.2 | 62.0 | 63.4 | 50.7 ¹ |
 
 Through FFmpeg, CUDA frames run at FFmpeg's own upload rate. Host frames
 reach 63-90% of FFmpeg alone where FFmpeg is not the limit: the copy to the
@@ -398,7 +395,11 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   `bits_per_mb`, `quant_mat`, `alpha_bits`, `vendor`, and `-q:v` for a fixed
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
-- Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+- Both codecs run on a CUDA device and add `gpu` (the device index).
+  Without a device they fail to open. Speed is compared with `prores_ks`
+  only; decoded samples are checked against FFmpeg's `prores` decoder.
+  The library's CPU backend stays as the tests' reference, but FFmpeg does
+  not offer it.
 - The encoder keeps `-frames_in_flight` frames in the library at once, so its
   packets come out that many frames late (`AV_CODEC_CAP_DELAY`). The default
   is 8 for CUDA frames, whose encode needs several frames at once to keep
@@ -459,11 +460,11 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   unchanged.
 
 ```sh
-ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
+ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks; decode vs prores
 ```
 
 On FFmpeg 9.1, `test_wrapper.sh` passes all 26 cases (2026-12-13, RTX 4000
-Ada), on both backends where they apply:
+Ada):
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix
@@ -471,7 +472,7 @@ Ada), on both backends where they apply:
 - 30 frames and one frame in flight, a field-order switch mid-stream
 - CUDA frames: yuv422p10 at the default and one frame in flight, p210
   4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
-  alpha (cuda backend)
+  alpha
 - decoding to CUDA frames: 4:2:2 progressive and interlaced, 4444 with and
   without alpha, one frame in flight, a GPU-only 4:2:2 transcode (packets as
   `prores_ks`'s from FFmpeg's own decode), and the host-frame fallback
