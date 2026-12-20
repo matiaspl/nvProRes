@@ -398,7 +398,11 @@ ffmpeg -c:v prores_cuda -i in.mov -f rawvideo out.yuv
   `bits_per_mb`, `quant_mat`, `alpha_bits`, `vendor`, and `-q:v` for a fixed
   quantiser. `-flags +ildct` enables interlacing, with field order taken from
   each frame.
-- Both codecs add `backend` (auto/cpu/cuda), `gpu` and `cpu_threads`.
+- Both codecs run on a CUDA device and add `gpu` (the device index).
+  Without a device they fail to open: FFmpeg's own `prores_ks` and
+  `prores` are the CPU codecs, and the comparison that matters. The
+  library's CPU backend stays as the tests' reference, but FFmpeg does not
+  offer it.
 - The encoder keeps `-frames_in_flight` frames in the library at once, so its
   packets come out that many frames late (`AV_CODEC_CAP_DELAY`). The default
   is 8 for CUDA frames, whose encode needs several frames at once to keep
@@ -463,7 +467,7 @@ ffmpeg/test_wrapper.sh /path/to/ffmpeg     # prores_cuda vs prores_ks / prores
 ```
 
 On FFmpeg 9.1, `test_wrapper.sh` passes all 26 cases (2026-12-13, RTX 4000
-Ada), on both backends where they apply:
+Ada):
 - 8-bit 4:2:0, 12-bit and RGB sources that FFmpeg converts first
 - alpha with 8 or 16 bits, interlaced TFF and BFF
 - fixed qscale, colour tags, vendor and quantiser matrix
@@ -471,7 +475,7 @@ Ada), on both backends where they apply:
 - 30 frames and one frame in flight, a field-order switch mid-stream
 - CUDA frames: yuv422p10 at the default and one frame in flight, p210
   4:2:2, 4444 + alpha and interlaced 4444 XQ with 8-bit
-  alpha (cuda backend)
+  alpha
 - decoding to CUDA frames: 4:2:2 progressive and interlaced, 4444 with and
   without alpha, one frame in flight, a GPU-only 4:2:2 transcode (packets as
   `prores_ks`'s from FFmpeg's own decode), and the host-frame fallback
